@@ -14,14 +14,15 @@
  */
 package tgx.gradle.task
 
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.*
+import tgx.gradle.googleServicesClient
+import tgx.gradle.readGoogleServicesJson
 
 @CacheableTask
 abstract class ValidateApiTokensTask : DefaultTask() {
@@ -35,19 +36,13 @@ abstract class ValidateApiTokensTask : DefaultTask() {
   @TaskAction
   fun validateGoogleServicesJsonFile () {
     val appId = applicationId.get()
-    val json = googleServicesJson.get().asFile.readText()
-    val googleServices = Json.parseToJsonElement(json)
-    var foundPackageName: String? = null
-    googleServices.jsonObject["client"]!!.jsonArray.filter {
-      // client_info.android_client_info.package_name
-      val clientInfo = it.jsonObject["client_info"]!!.jsonObject
-      val googleAppId = clientInfo["mobilesdk_app_id"]!!.jsonPrimitive.content
-      val clientInfoPackage = clientInfo["android_client_info"]!!.jsonObject["package_name"]!!.jsonPrimitive.content
-      foundPackageName = clientInfoPackage
-      clientInfoPackage == appId && (googleAppId != "1:1037154859800:android:683d617a5fe76437" || clientInfoPackage == "org.thunderdog.challegram")
-    }.ifEmpty {
+    val json = readGoogleServicesJson(googleServicesJson.get().asFile)
+    val client = googleServicesClient(json, appId)
+    val googleAppId = client?.get("client_info")?.jsonObject?.get("mobilesdk_app_id")?.jsonPrimitive?.contentOrNull
+    if (googleAppId.isNullOrBlank() ||
+      (googleAppId == "1:1037154859800:android:683d617a5fe76437" && appId != "org.thunderdog.challegram")) {
       error(
-        "google_services.json is not updated for $appId package. Found: $foundPackageName. " +
+        "google-services.json is not updated for $appId package. " +
         "Notifications in the app won't work without properly updating it."
       )
     }

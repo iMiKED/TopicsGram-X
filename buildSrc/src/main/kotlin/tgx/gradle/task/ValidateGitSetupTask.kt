@@ -8,6 +8,7 @@ import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.tasks.*
 import tgx.gradle.fatal
 import tgx.gradle.requireDir
+import tgx.gradle.source.GitInformationSource
 import java.io.File
 
 abstract class ValidateGitSetupTask : DefaultTask() {
@@ -29,7 +30,11 @@ abstract class ValidateGitSetupTask : DefaultTask() {
   @TaskAction
   fun validateGitSetup() {
     val mainRepo = requireDir(mainDir.get().asFile)
-    if (!mainRepo.resolve(".git").isDirectory) {
+    // Linked worktrees have a .git file. Never accept a repository found only in a parent.
+    val isCheckout = mainRepo.resolve(".git").exists() && GitInformationSource.openRepository(mainRepo).use {
+      !it.isBare && it.workTree.canonicalFile == mainRepo.canonicalFile
+    }
+    if (!isCheckout) {
       fatal("Fetch repository with submodules via git")
     }
     if (mainRepo.absolutePath.any(Char::isWhitespace)) {

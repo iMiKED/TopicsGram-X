@@ -27,6 +27,25 @@ public final class ForumNavigation {
   // TDLib ForumTopicId::general(), an int32 forum identity, NOT a message/thread id.
   public static final int GENERAL_TOPIC_ID = 1;
 
+  /** Server mode and the user's local placement of the topic panel are independent. */
+  public enum Mode {
+    NONE, LIST, TABS, SIDEBAR;
+
+    public boolean usesTopicPanel () {
+      return this == TABS || this == SIDEBAR;
+    }
+  }
+
+  public static Mode mode (@Nullable TdApi.Supergroup group) {
+    if (group == null || !group.isForum) {
+      return Mode.NONE;
+    }
+    if (group.hasForumSidebar) {
+      return Mode.SIDEBAR;
+    }
+    return group.hasForumTabs ? Mode.TABS : Mode.LIST;
+  }
+
   public static boolean openTabs (
     boolean isForum,
     boolean hasForumTabs,

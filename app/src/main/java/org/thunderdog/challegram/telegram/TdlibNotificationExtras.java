@@ -21,6 +21,7 @@ import android.widget.Toast;
 import androidx.annotation.Nullable;
 import androidx.annotation.StringRes;
 
+import org.drinkless.tdlib.Client;
 import org.drinkless.tdlib.TdApi;
 import org.thunderdog.challegram.Log;
 import org.thunderdog.challegram.R;
@@ -29,6 +30,7 @@ import org.thunderdog.challegram.core.Lang;
 import org.thunderdog.challegram.data.ForumNotificationReadScope;
 // endregion
 import org.thunderdog.challegram.tool.UI;
+import org.thunderdog.challegram.unsorted.Passcode;
 
 // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
 import java.util.List;
@@ -76,7 +78,12 @@ public class TdlibNotificationExtras {
   }
 
   public TdlibNotificationExtras (int accountId, int category) {
+    this(accountId, category, 0);
+  }
+
+  private TdlibNotificationExtras (int accountId, int category, long ownerId) {
     this.accountId = accountId;
+    this.ownerId = ownerId;
     this.category = category;
     this.chatId = 0;
     this.topicId = null;
@@ -97,10 +104,10 @@ public class TdlibNotificationExtras {
     int accountId = bundle.getInt("account_id", TdlibAccount.NO_ID);
     int category = bundle.getInt("category", -1);
     if (accountId == TdlibAccount.NO_ID || category == -1) {
-      Log.w("Incomplete notification extras: %s", bundle);
+      Log.w("Incomplete notification category extras");
       return null;
     }
-    return new TdlibNotificationExtras(accountId, category);
+    return new TdlibNotificationExtras(accountId, category, bundle.getLong("account_owner"));
   }
 
   public static @Nullable TdlibNotificationExtras parse (Bundle bundle) {
@@ -120,12 +127,13 @@ public class TdlibNotificationExtras {
     int[] readForumTopicIds = getIntArray(bundle, "read_forum_topic_ids");
     // endregion
     if (accountId == TdlibAccount.NO_ID || category == -1 || chatId == 0 || maxNotificationId == 0 || notificationGroupId == 0) {
-      Log.w("Incomplete notification extras: %s", bundle);
+      Log.w("Incomplete notification extras");
       return null;
     }
     // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
     return new TdlibNotificationExtras(
       accountId,
+      bundle.getLong("account_owner"),
       category,
       chatId,
       topicId,
@@ -141,6 +149,14 @@ public class TdlibNotificationExtras {
   }
 
   public final int accountId;
+  private final long ownerId;
+
+  boolean matchesAccount (Tdlib tdlib) {
+    // Older intents carry only the account slot.
+    return tdlib.id() == accountId && tdlib.isAuthorized() && !tdlib.account().isLoggingOut() &&
+      (ownerId == 0 || ownerId == tdlib.myUserId(true));
+  }
+
   public final int category;
   public final long chatId;
   public final TdApi.MessageTopic topicId;
@@ -159,6 +175,7 @@ public class TdlibNotificationExtras {
   // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
   private TdlibNotificationExtras (
     int accountId,
+    long ownerId,
     int category,
     long chatId,
     TdApi.MessageTopic topicId,
@@ -172,6 +189,7 @@ public class TdlibNotificationExtras {
   ) {
   // endregion
     this.accountId = accountId;
+    this.ownerId = ownerId;
     this.category = category;
     this.chatId = chatId;
     this.topicId = topicId;
@@ -188,7 +206,10 @@ public class TdlibNotificationExtras {
 
   public static void put (Intent intent, Tdlib tdlib, TdlibNotificationGroup group, boolean needReply, long[] messageIds, long[] userIds) {
     final TdlibNotification lastNotification = group.lastNotification();
+    // Extras are not part of PendingIntent identity. Keep the receiver's exact action intact.
+    intent.addCategory("account." + tdlib.id());
     intent.putExtra("account_id", tdlib.id());
+    intent.putExtra("account_owner", tdlib.myUserId(true));
     intent.putExtra("category", group.getCategory());
     intent.putExtra("chat_id", group.getChatId());
     Td.put(intent, "topic_id", group.getMessageTopicId());
@@ -249,58 +270,83 @@ public class TdlibNotificationExtras {
     setMuteFor(tdlib, muteFor);
   }
 
-  // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
   public void read (Tdlib tdlib, @Nullable Runnable after) {
-  // endregion
+    if (!matchesAccount(tdlib) || Passcode.instance().isLocked()) {
+      if (after != null) after.run();
+      return;
+    }
     boolean needToast = tdlib.notifications().isUnknownGroup(notificationGroupId);
+    Client client = tdlib.client();
     if (areMentions) {
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      List<TdApi.Function<TdApi.Ok>> requests = ForumNotificationReadScope.requests(
-        chatId,
-        readForumTopicIds
-      );
-      ForumNotificationReadScope.Completion completion = new ForumNotificationReadScope.Completion(
-        requests.size()
-      );
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      AtomicInteger remaining = new AtomicInteger(requests.size());
-      // endregion
-      for (TdApi.Function<TdApi.Ok> request : requests) {
-        tdlib.client().send(request, result -> {
-          boolean success = result.getConstructor() == TdApi.Ok.CONSTRUCTOR;
-          if (completion.onResult(success)) {
-            hide(tdlib);
-            if (needToast) {
-              UI.showToast(R.string.NotificationReadMentions, Toast.LENGTH_SHORT);
-            }
-          } else if (!success) {
-            UI.showError(result);
+      TdApi.Supergroup group = tdlib.chatToSupergroup(chatId);
+      if (ChatId.isSupergroup(chatId) && (group == null || group.isForum) &&
+        (readForumTopicIds == null || readForumTopicIds.length == 0)) {
+        // A push or a partial group has no complete mention scope. Never substitute the tap's
+        // latest topic or mark the entire forum read. Let TDLib remove just the resolved rows.
+        if (messageIds == null) {
+          if (after != null) after.run();
+          return;
+        }
+        tdlib.send(new TdApi.GetMessages(chatId, messageIds), (messages, error) -> {
+          int[] topics = error == null && messages != null ?
+            TdlibNotificationRoute.mentionTopics(chatId, messageIds, messages.messages) : null;
+          if (topics == null || !tdlib.ownsClient(client) || !matchesAccount(tdlib) || Passcode.instance().isLocked()) {
+            if (after != null) after.run();
+          } else {
+            readMentions(tdlib, client, topics, false, needToast, after);
           }
-          // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-          if (remaining.decrementAndGet() == 0 && after != null) {
-            after.run();
-          }
-          // endregion
         });
+      } else {
+        readMentions(tdlib, client, readForumTopicIds, true, needToast, after);
       }
       return;
-      // endregion
     }
-    // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
+    if (messageIds == null) {
+      if (after != null) after.run();
+      return;
+    }
     tdlib.readNotificationMessages(chatId, messageIds, (ok, error) -> {
       if (error != null) {
         UI.showError(error);
-      } else {
+      } else if (tdlib.ownsClient(client) && matchesAccount(tdlib)) {
         hide(tdlib);
         if (needToast) {
           UI.showToast(R.string.NotificationRead, Toast.LENGTH_SHORT);
         }
       }
-      if (after != null) {
-        after.run();
-      }
+      if (after != null) after.run();
     });
-    // endregion
+  }
+
+  private void readMentions (Tdlib tdlib, Client client, @Nullable int[] topics, boolean complete,
+                             boolean needToast, @Nullable Runnable after) {
+    if (topics != null) {
+      for (int topic : topics) {
+        if (topic <= 0) {
+          if (after != null) after.run();
+          return;
+        }
+      }
+    }
+    List<TdApi.Function<TdApi.Ok>> requests = ForumNotificationReadScope.requests(chatId, topics);
+    ForumNotificationReadScope.Completion completion = new ForumNotificationReadScope.Completion(requests.size());
+    AtomicInteger remaining = new AtomicInteger(requests.size());
+    for (TdApi.Function<TdApi.Ok> request : requests) {
+      client.send(request, result -> {
+        boolean success = result instanceof TdApi.Ok;
+        if (completion.onResult(success) && tdlib.ownsClient(client) && matchesAccount(tdlib)) {
+          if (complete) hide(tdlib);
+          if (needToast) {
+            UI.showToast(R.string.NotificationReadMentions, Toast.LENGTH_SHORT);
+          }
+        } else if (!success) {
+          UI.showError(result);
+        }
+        if (remaining.decrementAndGet() == 0 && after != null) {
+          after.run();
+        }
+      });
+    }
   }
 
   public void hide (Tdlib tdlib) {

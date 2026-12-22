@@ -51,6 +51,7 @@ import org.thunderdog.challegram.mediaview.paint.PaintState;
 import org.thunderdog.challegram.navigation.ViewController;
 import org.thunderdog.challegram.telegram.Tdlib;
 import org.thunderdog.challegram.telegram.TdlibFilesManager;
+import org.thunderdog.challegram.telegram.TdlibUi;
 import org.thunderdog.challegram.tool.Screen;
 import org.thunderdog.challegram.tool.TGMimeType;
 import org.thunderdog.challegram.unsorted.Settings;
@@ -71,7 +72,9 @@ import me.vkryl.android.util.MultipleViewProvider;
 import me.vkryl.core.BitwiseUtils;
 import me.vkryl.core.StringUtils;
 import me.vkryl.core.reference.ReferenceList;
+import tgx.player.VideoDecoders;
 import tgx.td.ChatId;
+import tgx.td.MessageId;
 import tgx.td.Td;
 import tgx.td.data.HlsVideo;
 
@@ -411,6 +414,8 @@ public class MediaItem implements MessageSourceProvider, InvalidateContentProvid
 
     this.targetGif = new GifFile(tdlib, animation);
     this.targetGif.setScaleType(GifFile.FIT_CENTER);
+    // A document is the file as it was sent, which the server makes no MP4 of
+    this.targetGif.setKeepsTransparency(isDocument);
     if (sourceChatId != 0 && sourceMessageId != 0 && (!Settings.instance().needAutoplayGIFs() && !isDocument)) {
       this.targetGif.setIsStill(true);
     }
@@ -496,6 +501,9 @@ public class MediaItem implements MessageSourceProvider, InvalidateContentProvid
   private void setVideo (TdApi.Video video, TdApi.AlternativeVideo[] alternativeVideos, @Nullable TdApi.Photo cover, boolean allowIcon, boolean isDocument) {
     this.sourceVideo = video;
     this.sourceAlternativeVideos = alternativeVideos;
+    if (alternativeVideos != null && alternativeVideos.length > 0) {
+      VideoDecoders.prefetchVideoDecoders();
+    }
 
     if (cover != null) {
       setMiniThumbnail(cover.minithumbnail);
@@ -992,7 +1000,7 @@ public class MediaItem implements MessageSourceProvider, InvalidateContentProvid
       case TdApi.MessageAnimation.CONSTRUCTOR ->
         new MediaItem(context, tdlib, chatId, sponsoredMessage.messageId, null, 0, (TdApi.MessageAnimation) sponsoredMessage.content);
       default -> {
-        Td.assertMessageContent_cc875c63();
+        Td.assertMessageContent_e4738066();
         throw Td.unsupported(sponsoredMessage.content);
       }
     };
@@ -1555,9 +1563,17 @@ public class MediaItem implements MessageSourceProvider, InvalidateContentProvid
 
   public TextEntity[] getCaptionEntities () {
     if (captionEntities == null) {
-      captionEntities = TextEntity.valueOf(tdlib, caption, null);
+      captionEntities = TextEntity.valueOf(tdlib, caption, openParameters());
     }
     return captionEntities;
+  }
+
+  private @Nullable TdlibUi.UrlOpenParameters openParameters () {
+    if (sourceChatId != 0 && sourceSponsoredMessage == null) {
+      return new TdlibUi.UrlOpenParameters()
+        .sourceMessage(new MessageId(sourceChatId, sourceMessageId));
+    }
+    return null;
   }
 
   // Secret stuff

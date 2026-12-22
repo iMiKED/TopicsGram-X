@@ -166,6 +166,19 @@ public class TextPart {
     return TextEntity.equals(this.entity, entity, TextEntity.COMPARE_MODE_SPOILER, source.getText());
   }
 
+  private boolean isFormatOnly () {
+    // Marks of direction, joiners and other format characters draw nothing without width
+    if (width != 0 || media != null || emojiInfo != null) {
+      return false;
+    }
+    for (int i = start; i < end; i++) {
+      if (Character.getType(line.charAt(i)) != Character.FORMAT) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   public boolean isWhitespace () {
     return entity == null && (this.end - this.start) == Strings.countCharacters(line, start, end, (c) -> c == ' ');
   }
@@ -241,6 +254,10 @@ public class TextPart {
     return media != null;
   }
 
+  boolean canDrawRange () {
+    return media == null && emojiInfo == null && !BiDiUtils.isRtl(bidiEntity);
+  }
+
   public int makeX (int startX, int endX, int endXBottomPadding) {
     int x;
     int startXPadding, endXPadding;
@@ -277,7 +294,7 @@ public class TextPart {
     return source;
   }
 
-  private TextPaint getPaint (int partIndex, float alpha, @Nullable TextColorSet defaultTheme) {
+  TextPaint getPaint (int partIndex, float alpha, @Nullable TextColorSet defaultTheme) {
     TextPaint textPaint = source.getTextPaint(entity);
     int textColor = source.getTextColor(defaultTheme, entity, source.isClickable(entity), source.isPressed(partIndex));
     textPaint.setColor(ColorUtils.alphaColor(alpha, textColor));
@@ -292,12 +309,17 @@ public class TextPart {
     TextPaint paint = getPaint(partIndex, alpha, colorProvider);
     final float textSize = paint.getTextSize();
     final int textY = y + source.getAscent(textSize) + paint.baselineShift;
-    c.drawText(line, start, end, x, textY, paint);
-    drawDiffUnderline(c, x, textY, paint.measureText(line, start, end), alpha);
+    drawText(c, end, x, textY, paint);
+    if (isDiffReplacement()) {
+      drawDiffUnderline(c, x, textY, paint.measureText(line, start, end), alpha);
+    }
+  }
+
+  private boolean isDiffReplacement () {
+    return entity instanceof TextEntityCustom && ((TextEntityCustom) entity).isDiffReplacement();
   }
 
   private void drawDiffUnderline (Canvas canvas, float x, float baseline, float width, float alpha) {
-    if (!(entity instanceof TextEntityCustom) || !((TextEntityCustom) entity).isDiffReplacement()) return;
     android.graphics.Path wave = new android.graphics.Path();
     float step = Screen.dp(2), y = baseline + Screen.dp(2);
     wave.moveTo(x, y);
@@ -307,6 +329,15 @@ public class TextPart {
     }
     android.graphics.Paint paint = Paints.strokeSmallPaint(ColorUtils.alphaColor(alpha, org.thunderdog.challegram.theme.Theme.textLinkColor()));
     canvas.drawPath(wave, paint);
+  }
+
+  private void drawText (Canvas c, int end, float x, float y, TextPaint paint) {
+    final char[] chars = source.getDrawnChars(line);
+    if (chars != null) {
+      c.drawText(chars, start, end - start, x, y, paint);
+    } else {
+      c.drawText(line, start, end, x, y, paint);
+    }
   }
 
   private void drawError (Canvas c, float cx, float cy, float radius, float alpha, int color) {
@@ -359,6 +390,9 @@ public class TextPart {
   }
 
   public void draw (int partIndex, Canvas c, int startX, int endX, int endXBottomPadding, int startY, float alpha, @Nullable TextColorSet colorProvider, @Nullable ComplexReceiver receiver) {
+    if (isFormatOnly()) {
+      return;
+    }
     final int y = startY + this.y;
     final int x = makeX(startX, endX, endXBottomPadding);
     final TextPaint textPaint = getPaint(partIndex, alpha, colorProvider);
@@ -367,7 +401,7 @@ public class TextPart {
     if (media != null) {
       if (media.isNotFoundCustomEmoji()) {
         if (emojiInfo != null) {
-          drawEmoji(c, x, y, textPaint, alpha);
+          drawEmoji(c, x, y, textPaint, 1f);
         } else {
           drawError(c, x + height / 2f, y + height / 2f, height / 2f, alpha, 0xffff0000);
         }
@@ -411,7 +445,7 @@ public class TextPart {
         }
       }
     } else if (isRecognizedEmoji()) {
-      drawEmoji(c, x, y, textPaint, alpha);
+      drawEmoji(c, x, y, textPaint, 1f);
     } else {
       final int textY = y + source.getAscent(textSize) + textPaint.baselineShift;
       if (DEBUG && BiDiUtils.isValid(bidiEntity)) {
@@ -421,11 +455,23 @@ public class TextPart {
       }
 
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && BiDiUtils.isValid(bidiEntity)) {
-        c.drawTextRun(line, start, end, 0, line.length(), x, textY, BiDiUtils.isRtl(bidiEntity), textPaint);
+        final boolean isRtl = BiDiUtils.isRtl(bidiEntity);
+        final char[] chars = source.getDrawnChars(line);
+        // As layout measures it: Canvas looks for the ends of words in the whole context
+        final int contextStart = Math.max(0, start - Text.MEASURE_CONTEXT_LENGTH);
+        final int contextEnd = Math.min(line.length(), end + Text.MEASURE_CONTEXT_LENGTH);
+        if (chars != null) {
+          c.drawTextRun(chars, start, end - start, contextStart, contextEnd - contextStart,
+            x, textY, isRtl, textPaint);
+        } else {
+          c.drawTextRun(line, start, end, contextStart, contextEnd, x, textY, isRtl, textPaint);
+        }
       } else {
-        c.drawText(line, start, end, x, textY, textPaint);
+        drawText(c, end, x, textY, textPaint);
       }
-      drawDiffUnderline(c, x, textY, width, alpha);
+      if (isDiffReplacement()) {
+        drawDiffUnderline(c, x, textY, width, alpha);
+      }
     }
   }
 

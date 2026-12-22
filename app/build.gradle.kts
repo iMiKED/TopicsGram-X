@@ -1,16 +1,16 @@
 @file:Suppress("UnstableApiUsage", "AvoidApplyPluginMethod")
 
 import androidx.baselineprofile.gradle.consumer.BaselineProfileConsumerExtension
-import com.android.build.api.artifact.SingleArtifact
 import com.android.build.api.variant.BuildConfigField
 import com.android.build.api.variant.ResValue
 import com.android.build.api.variant.impl.VariantOutputImpl
 import com.android.build.gradle.tasks.ExternalNativeBuildTask
+import org.gradle.api.tasks.testing.Test
 import org.gradle.kotlin.dsl.support.uppercaseFirstChar
 import tgx.gradle.*
+import tgx.gradle.source.BinarySource
 import tgx.gradle.source.GitInformationSource
 import tgx.gradle.task.*
-import tgx.test.configureTests
 import java.util.*
 
 plugins {
@@ -47,6 +47,15 @@ val appliedNdkVersion = if (useLegacyNdk) {
   config.build.primaryNdkVersion
 }
 val ndkMinSdkVersion = appliedNdkVersion.ndkVersionToMinSdk()
+// Taken also when only arm ABIs are built, which don't need it, so that the arguments of CMake,
+// which name the folder of its build, don't depend on -Pabi
+val nasm = providers.of(BinarySource::class) {
+  parameters {
+    name.set("nasm")
+    msys2Dir.set(msys2Directory(config.msys2Dir))
+    required.set(globalAbiFilters.any { it == "x86" || it == "x86_64" })
+  }
+}.orNull
 
 val validateGitSetupTask = tasks.register<ValidateGitSetupTask>("validateGitSetup") {
   group = "Setup"
@@ -210,6 +219,33 @@ val patchOpusTask = tasks.register<PatchOpusTask>(
   outputDir.set(layout.buildDirectory.dir(
     "generated/tgx/opus"
   ))
+  modelCacheDir.set(gradle.gradleUserHomeDir.resolve("caches/tgx/opus"))
+  dependsOn(validateGitSetupTask)
+}
+
+val generateOpusDnnWeightsTask = tasks.register<GenerateOpusDnnWeightsTask>(
+  "generateOpusDnnWeights"
+) {
+  group = "Setup"
+  description = "Generates the weights of DRED and deep PLC of opus for calls"
+  msys2Dir.set(msys2Directory(config.msys2Dir))
+  opusDir.set(patchOpusTask.flatMap { it.outputDir })
+  outputDir.set(layout.buildDirectory.dir(
+    "generated/tgx/opus-dnn-weights"
+  ))
+}
+
+val deflatePrismaGrammarsTask = tasks.register<DeflateFileTask>(
+  "deflatePrismaGrammars"
+) {
+  group = "Setup"
+  description = "Compresses the grammars of libprisma, which libtgxjni.so includes"
+  inputFile.set(layout.projectDirectory.file(
+    "jni/third_party/libprisma/libprisma/grammars.dat"
+  ))
+  outputFile.set(layout.buildDirectory.file(
+    "generated/tgx/prisma/grammars.dat.z"
+  ))
   dependsOn(validateGitSetupTask)
 }
 
@@ -291,16 +327,21 @@ val buildTlottieTasks = Sdk.VARIANTS.values.filter {
       })
       sdkFlavor.set(sdkVariant.flavor)
       abi.set(abiFilter)
-      // Optimizations guided by the profile of drawing on a device of the ABI, see
-      // generateTlottieProfile
-      val profileFile = layout.projectDirectory.file("jni/tlottie/${abiFilter}.profdata")
+      // Branch protection builds core and alloc, and a build script of their dependencies is a
+      // program of the host, which Rust for Windows links only with Visual Studio
+      val isProtected = sdkVariant.usesBranchProtection && abiFilter == "arm64-v8a" &&
+        !hostTag.get().startsWith("windows")
+      branchProtection.set(isProtected)
+      val profileName = if (isProtected) "$abiFilter-protected" else abiFilter
+      val profileFile = layout.projectDirectory.file("jni/tlottie/${profileName}.profdata")
       if (profileFile.asFile.exists()) {
         profile.set(profileFile)
         profiles.set(layout.projectDirectory.file("jni/tlottie/profiles.properties"))
       }
-      // Output
+      // Output, shared by flavors with the same options
+      val buildFolder = if (isProtected) "protected" else "plain"
       buildDir.set(layout.buildDirectory.dir(
-        "generated/tgx/tlottie-build/${abiFilter}"
+        "generated/tgx/tlottie-build/${buildFolder}/${abiFilter}"
       ))
       outputDir.set(layout.buildDirectory.dir(
         "generated/tgx/tlottie/${sdkVariant.flavor}/${abiFilter}"
@@ -314,30 +355,6 @@ val buildTlottieTask = tasks.register("buildTlottie") {
   group = "Setup"
   description = "Builds tlottie for all flavors and abis (${buildTlottieTasks.size} total)"
   dependsOn(buildTlottieTasks.values)
-}
-
-// Profiles of drawing of tlottie, made by hand on a device of the ABI after updates of tlottie or
-// Rust, e.g. ANDROID_SERIAL=<device> ./gradlew ":app:generateTlottieProfile[arm64-v8a]"
-// -Ptlottie.samples=<folder with emoji, sticker and effect>. x86 and x86_64 have no device to make
-// them on
-val tlottieSamples = providers.gradleProperty("tlottie.samples").map { File(it) }
-listOf("arm64-v8a", "armeabi-v7a").filter { it in globalAbiFilters }.forEach { abiFilter ->
-  tasks.register<GenerateTlottieProfileTask>("generateTlottieProfile[$abiFilter]") {
-    group = "Setup"
-    description = "Makes the profile of drawing of tlottie for $abiFilter on a connected device"
-    sdkDir.set(File(config.sdkDir))
-    ndkVersion.set(config.build.primaryNdkVersion)
-    hostTag.set(findHostTag())
-    rustDir.set(File(config.rustDir))
-    rustVersion.set(config.build.rustVersion)
-    abi.set(abiFilter)
-    inputDir.set(layout.projectDirectory.dir("jni/third_party/tlottie"))
-    runner.set(layout.projectDirectory.file("jni/tlottie/profile.c"))
-    samples.fileProvider(tlottieSamples)
-    profile.set(layout.projectDirectory.file("jni/tlottie/$abiFilter.profdata"))
-    profiles.set(layout.projectDirectory.file("jni/tlottie/profiles.properties"))
-    buildDir.set(layout.buildDirectory.dir("generated/tgx/tlottie-profile/$abiFilter"))
-  }
 }
 
 val buildFfmpegTasks = Sdk.VARIANTS.values.filter {
@@ -470,6 +487,8 @@ android {
 
     buildConfigString("THEME_FILE_EXTENSION", App.THEME_EXTENSION)
 
+    buildConfigString("OPUS_DNN_WEIGHTS_ASSET", Config.OPUS_DNN_WEIGHTS_ASSET)
+
     // Migrated from abi flavors
 
     buildConfigString("NDK_VERSION", ndkVersion)
@@ -563,6 +582,8 @@ android {
     }.get()
     buildConfigString("FFMPEG_COMMIT", ffmpegGit.commitHashShort)
     buildConfigString("FFMPEG_COMMIT_URL", ffmpegGit.commitUrl)
+    val ffmpegRelease = layout.projectDirectory.file("jni/third_party/ffmpeg/RELEASE").asFile
+    buildConfigString("FFMPEG_VERSION", requireFile(ffmpegRelease).readText().trim())
 
     // WebP version
 
@@ -571,6 +592,16 @@ android {
     }.get()
     buildConfigString("WEBP_COMMIT", webpGit.commitHashShort)
     buildConfigString("WEBP_COMMIT_URL", webpGit.commitUrl)
+    val webpDecoder = layout.projectDirectory.file("jni/third_party/webp/src/dec/vp8i_dec.h").asFile
+    val webpDecoderHeader = requireFile(webpDecoder).readText()
+    val webpVersion = listOf("MAJ", "MIN", "REV").joinToString(".") { part ->
+      Regex("^#define DEC_${part}_VERSION (\\d+)$", RegexOption.MULTILINE)
+        .find(webpDecoderHeader)
+        ?.groupValues
+        ?.get(1)
+        ?: fatal("WebP version not found!")
+    }
+    buildConfigString("WEBP_VERSION", webpVersion)
 
     // Set application version
 
@@ -618,7 +649,7 @@ android {
       create(variant.flavor) {
         dimension = "SDK"
         isDefault = sdkIndex == Sdk.LATEST
-        if (variant.isLatest) {
+        if (variant.isLatest && !stage8Synthetic) {
           testInstrumentationRunner = "org.thunderdog.challegram.miniapps.MiniAppWebViewInstrumentation"
         }
 
@@ -627,6 +658,11 @@ android {
         }
 
         buildConfigBool("CALLS_AVAILABLE", !variant.isLegacy)
+
+        val firebaseInstallationIdEnabled =
+          !config.useLegacyFcmToken && "sinceMarshmallow" in findExtraFolders(variant)
+        buildConfigBool("FIREBASE_INSTALLATION_ID_ENABLED", firebaseInstallationIdEnabled)
+        manifestPlaceholders["firebaseInstallationIdEnabled"] = firebaseInstallationIdEnabled
 
         val selectedMinSdk = maxOf(
           variant.minSdk,
@@ -670,9 +706,13 @@ android {
             "-DCMAKE_C_FLAGS=-D_LARGEFILE_SOURCE=1 ${flags.joinToString(" ")}",
             "-DCMAKE_CXX_FLAGS=-std=c++17 ${flags.joinToString(" ")}",
             "-DTGX_FLAVOR=${variant.flavor}",
+            "-DTGX_BRANCH_PROTECTION=${if (variant.usesBranchProtection) "ON" else "OFF"}",
             "-DTGX_ROOT_DIR=${project.isolated.rootProject.projectDirectory.asFile.absoluteFile.invariantSeparatorsPath}",
             "-DFFMPEG_LIBS=${Config.FFMPEG_LIBS.joinToString(";")}"
           )
+          if (nasm != null) {
+            arguments("-DTGX_NASM=${File(nasm).invariantSeparatorsPath}")
+          }
 
           val dirs = mapOf(
             "ANDROIDX_MEDIA_DIR" to layout.buildDirectory.dir(
@@ -689,6 +729,9 @@ android {
             ),
             "TLOTTIE_DIR" to layout.buildDirectory.dir(
               "generated/tgx/tlottie/${variant.flavor}"
+            ),
+            "PRISMA_GRAMMARS_DIR" to layout.buildDirectory.dir(
+              "generated/tgx/prisma"
             )
           ).map {
             "-D${it.key}=${it.value.get().asFile.absoluteFile.invariantSeparatorsPath}"
@@ -829,7 +872,8 @@ android {
 
       nativeBuildTasks.addAll(arrayOf(
         patchJetpackMediaTasks[sdkVariant.jetpackMediaFlavor]!!,
-        patchOpusTask
+        patchOpusTask,
+        deflatePrismaGrammarsTask
       ))
 
       val abiFilters = variant.findAbiFilters(globalAbiFilters)
@@ -889,6 +933,11 @@ android {
         )
         addGeneratedSourceDirectory(
           generateEmojiSetsTask, GenerateEmojiSetsTask::kotlinOutputDir
+        )
+      }
+      if (!sdkVariant.isLegacy) {
+        variant.sources.assets?.addGeneratedSourceDirectory(
+          generateOpusDnnWeightsTask, GenerateOpusDnnWeightsTask::outputDir
         )
       }
 
@@ -1027,27 +1076,21 @@ android {
           "src/google/$folderName/AndroidManifest.xml"
         )
       }
-
-      if (variant.isMinifyEnabled) {
-        val variantName = variant.name.uppercaseFirstChar()
-        val copyTask = project.tasks.register<Copy>(
-          "copy${variantName}MappingFile"
-        ) {
-          description = "Creates a copy of mapping.txt with a build name"
-          from(variant.artifacts.get(SingleArtifact.OBFUSCATION_MAPPING_FILE))
-          into(project.layout.buildDirectory.dir("outputs/mapping/${variant.name}"))
-          val mappingFileName = "${config.outputFileNamePrefix}-$baseVersionName.$baseVersionCode$flavorVersionNameSuffix$buildTypeSuffix"
-          rename("mapping.txt", "$mappingFileName.txt")
-        }
-        project.afterEvaluate {
-          project.tasks.findByName("assemble$variantName")?.finalizedBy(copyTask)
-        }
-      }
     }
   }
 }
 
-configureTests()
+val hasTests = rootDir.resolve("tests/.git").exists()
+if (hasTests) {
+  apply(plugin = "tgx-tests-app")
+} else {
+  tasks.withType<Test>().configureEach {
+    useJUnit()
+    failOnNoDiscoveredTests.set(true)
+    reports.junitXml.required.set(true)
+    reports.html.required.set(true)
+  }
+}
 
 extensions.configure<BaselineProfileConsumerExtension> {
   mergeIntoMain = false
@@ -1055,10 +1098,12 @@ extensions.configure<BaselineProfileConsumerExtension> {
   saveInSrc = true
   warnings.disabledVariants = false
   warnings.variantHasNoBaselineProfileDependency = false
-  Sdk.VARIANTS.values.filter {
-    it.usesBaselineProfile
-  }.forEach { variant ->
-    variants.create("${variant.flavor}Release").from(project(":tests:baseline-profile"))
+  if (hasTests) {
+    Sdk.VARIANTS.values.filter {
+      it.usesBaselineProfile
+    }.forEach { variant ->
+      variants.create("${variant.flavor}Release").from(project(":tests:baseline-profile"))
+    }
   }
 }
 
@@ -1088,8 +1133,6 @@ afterEvaluate {
 }
 
 dependencies {
-  sinceLollipopImplementation(libs.androidx.webkit)
-  testImplementation(libs.junit)
   sinceNougatImplementation(libs.androidx.profileinstaller)
   flavorImplementation(
     libs.androidx.tracing.legacy,
@@ -1134,6 +1177,12 @@ dependencies {
     libs.androidx.browser.latest
   )
   flavorImplementation(
+    null,
+    libs.androidx.webkit.lollipop,
+    libs.androidx.webkit.marshmallow,
+    libs.androidx.webkit.latest
+  )
+  flavorImplementation(
     libs.androidx.work.runtime.legacy,
     libs.androidx.work.runtime.lollipop,
     libs.androidx.work.runtime.marshmallow,
@@ -1143,7 +1192,19 @@ dependencies {
     libs.androidx.exifinterface.legacy,
     libs.androidx.exifinterface.latest
   )
-  implementation(libs.androidx.biometric)
+  flavorImplementation(
+    libs.androidx.biometric.legacy,
+    libs.androidx.biometric.legacy,
+    libs.androidx.biometric.legacy,
+    libs.androidx.biometric.latest
+  )
+  Sdk.VARIANTS.values
+    .filter {
+      "sinceMarshmallowPreQ" in findExtraFolders(it)
+    }
+    .forEach {
+      "${it.flavor}CompileOnly"(project(":stub:fingerprint"))
+    }
   flavorImplementation(
     libs.androidx.palette.legacy,
     libs.androidx.palette.legacy,
@@ -1156,23 +1217,30 @@ dependencies {
   flavorImplementation(
     libs.androidx.camera.camera2.legacy,
     libs.androidx.camera.camera2.legacy,
+    libs.androidx.camera.camera2.marshmallow,
     libs.androidx.camera.camera2.latest
   )
   flavorImplementation(
     libs.androidx.camera.video.legacy,
     libs.androidx.camera.video.legacy,
+    libs.androidx.camera.video.marshmallow,
     libs.androidx.camera.video.latest
   )
   flavorImplementation(
     libs.androidx.camera.lifecycle.legacy,
     libs.androidx.camera.lifecycle.legacy,
+    libs.androidx.camera.lifecycle.marshmallow,
     libs.androidx.camera.lifecycle.latest
   )
   flavorImplementation(
     libs.androidx.camera.view.legacy,
     libs.androidx.camera.view.legacy,
+    libs.androidx.camera.view.marshmallow,
     libs.androidx.camera.view.latest
   )
+  // Credential Manager: https://developer.android.com/jetpack/androidx/releases/credentials
+  sinceNougatImplementation(libs.androidx.credentials.latest)
+  sinceNougatImplementation(libs.androidx.credentials.play.services.auth.latest)
   // Google Play Services: https://developers.google.com/android/guides/releases
   flavorImplementation(
     libs.google.play.services.base.legacy,
@@ -1225,6 +1293,7 @@ dependencies {
   flavorImplementation(
     libs.google.play.integrity.legacy,
     libs.google.play.integrity.lollipop,
+    libs.google.play.integrity.marshmallow,
     libs.google.play.integrity.latest
   )
   // ReCaptcha: https://cloud.google.com/recaptcha/docs/release-notes
@@ -1304,9 +1373,13 @@ dependencies {
   compileOnly(libs.annotations.jsr305)
   compileOnly(libs.annotations.kotlin)
 
-  // Tests: tests/README.md
-  testImplementation(libs.bundles.unit.test)
-  androidTestImplementation(project(":tests:core"))
+  if (hasTests) {
+    testImplementation(libs.bundles.unit.test)
+    androidTestImplementation(project(":tests:core"))
+  } else {
+    // Fork tests use JUnit 4 and the platform Instrumentation runners configured above.
+    testImplementation(libs.junit)
+  }
 }
 
 if (!config.isExperimentalBuild && !stage8Synthetic) {

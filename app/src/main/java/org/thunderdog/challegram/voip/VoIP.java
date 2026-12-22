@@ -28,9 +28,14 @@ import org.thunderdog.challegram.BuildConfig;
 import org.thunderdog.challegram.Log;
 import org.thunderdog.challegram.N;
 import org.thunderdog.challegram.telegram.Tdlib;
+import org.thunderdog.challegram.tool.UI;
+import org.thunderdog.challegram.unsorted.AppContext;
 import org.thunderdog.challegram.voip.annotation.CallNetworkType;
 
+import java.io.DataInputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.util.ArrayList;
@@ -38,11 +43,15 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 
 import me.vkryl.core.ArrayUtils;
 import me.vkryl.core.BitwiseUtils;
 import me.vkryl.core.StringUtils;
 import me.vkryl.core.lambda.Filter;
+import me.vkryl.core.lambda.RunnableData;
 import tgx.flavor.Flavor;
 import tgx.td.Td;
 
@@ -351,6 +360,54 @@ public class VoIP {
     return AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) / 2;
   }
 
+  private static @Nullable byte[] readOpusDnnWeights () {
+    final String asset = BuildConfig.OPUS_DNN_WEIGHTS_ASSET;
+    try (InputStream stream = AppContext.get().getAssets().open(asset)) {
+      byte[] weights = new byte[stream.available()];
+      new DataInputStream(stream).readFully(weights);
+      return weights;
+    } catch (IOException e) {
+      Log.e(Log.TAG_VOIP, "Unable to read %s", e, asset);
+      return null;
+    }
+  }
+
+  public static @Nullable Future<byte[]> readOpusDnnWeightsInBackground (
+    RunnableData<Future<byte[]>> onRead
+  ) {
+    if (!BuildConfig.CALLS_AVAILABLE) {
+      return null;
+    }
+    FutureTask<byte[]> task = new FutureTask<>(VoIP::readOpusDnnWeights) {
+      @Override
+      protected void done () {
+        UI.post(() -> onRead.runWithData(this));
+      }
+    };
+    new Thread(task, "OpusDnnWeights").start();
+    return task;
+  }
+
+  private static @Nullable byte[] getOpusDnnWeightsIfRead (@Nullable Future<byte[]> weights) {
+    if (weights == null) {
+      return null;
+    }
+    if (!weights.isDone()) {
+      Log.w(
+        Log.TAG_VOIP,
+        "%s isn't read yet, the call goes without DRED",
+        BuildConfig.OPUS_DNN_WEIGHTS_ASSET
+      );
+      return null;
+    }
+    try {
+      return weights.get();
+    } catch (ExecutionException | InterruptedException e) {
+      Log.e(Log.TAG_VOIP, "Unable to read %s", e, BuildConfig.OPUS_DNN_WEIGHTS_ASSET);
+      return null;
+    }
+  }
+
   public static void initialize (Context context) {
     Flavor.initializeWebRTC(context);
     int bufferSize = getNativeBufferSize(context);
@@ -366,7 +423,8 @@ public class VoIP {
     @CallNetworkType int networkType,
     boolean audioGainControlEnabled,
     int echoCancellationStrength,
-    boolean isMicDisabled
+    boolean isMicDisabled,
+    @Nullable Future<byte[]> opusDnnWeightsFuture
   ) throws IllegalArgumentException {
     final String[] tgCallsVersions;
     if (BuildConfig.CALLS_AVAILABLE) {
@@ -416,6 +474,8 @@ public class VoIP {
       isMicDisabled
     );
 
+    final byte[] opusDnnWeights = getOpusDnnWeightsIfRead(opusDnnWeightsFuture);
+
     VoIPInstance tgcalls = null;
     for (String version : stateReady.protocol.libraryVersions) {
       if (StringUtils.isEmpty(version)) {
@@ -429,7 +489,8 @@ public class VoIP {
             configuration,
             options,
             connectionStateListener,
-            version
+            version,
+            opusDnnWeights
           );
         } catch (Throwable t) {
           Log.i("Unknown tgcalls %s", t, version);

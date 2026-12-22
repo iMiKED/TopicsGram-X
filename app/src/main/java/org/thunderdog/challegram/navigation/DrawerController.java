@@ -47,6 +47,7 @@ import org.thunderdog.challegram.core.Lang;
 import org.thunderdog.challegram.support.ViewSupport;
 import org.thunderdog.challegram.telegram.GlobalAccountListener;
 import org.thunderdog.challegram.telegram.GlobalCountersListener;
+import org.thunderdog.challegram.telegram.GlobalResolvableProblemListener;
 import org.thunderdog.challegram.telegram.GlobalTokenStateListener;
 import org.thunderdog.challegram.telegram.SessionListener;
 import org.thunderdog.challegram.telegram.Tdlib;
@@ -94,7 +95,11 @@ import me.vkryl.core.collection.IntList;
 import me.vkryl.core.lambda.CancellableRunnable;
 import tgx.td.ChatId;
 
-public class DrawerController extends ViewController<Void> implements View.OnClickListener, Settings.ProxyChangeListener, GlobalAccountListener, GlobalCountersListener, BaseView.CustomControllerProvider, BaseView.ActionListProvider, View.OnLongClickListener, TdlibSettingsManager.NotificationProblemListener, TdlibOptionListener, SessionListener, GlobalTokenStateListener, SystemBackEventListener {
+public class DrawerController extends ViewController<Void> implements
+  View.OnClickListener, Settings.ProxyChangeListener, GlobalAccountListener, GlobalCountersListener,
+  BaseView.CustomControllerProvider, BaseView.ActionListProvider, View.OnLongClickListener,
+  TdlibSettingsManager.NotificationProblemListener, TdlibOptionListener, SessionListener,
+  GlobalTokenStateListener, SystemBackEventListener, GlobalResolvableProblemListener {
   private int currentWidth, shadowWidth;
 
   private boolean isVisible;
@@ -209,6 +214,11 @@ public class DrawerController extends ViewController<Void> implements View.OnCli
   }
 
   @Override
+  public void onResolvableProblemAvailabilityMightHaveChanged () {
+    checkSettingsClickBait();
+  }
+
+  @Override
   public void onNotificationProblemsAvailabilityChanged (Tdlib tdlib, boolean available) {
     checkSettingsClickBait();
   }
@@ -249,6 +259,7 @@ public class DrawerController extends ViewController<Void> implements View.OnCli
   @Override
   public void dispatchSystemInsets (View parentView, ViewGroup.MarginLayoutParams originalParams, Rect legacyInsets, Rect insets, Rect insetsWithoutIme, Rect systemInsets, Rect systemInsetsWithoutIme, boolean fitsSystemWindows) {
     super.dispatchSystemInsets(parentView, originalParams, legacyInsets, insets, insetsWithoutIme, systemInsets, systemInsetsWithoutIme, fitsSystemWindows);
+    setBottomInset(insets.bottom, insetsWithoutIme.bottom);
     originalParams.bottomMargin = 0;
     originalParams.leftMargin = 0;
     recyclerView.setPadding(systemInsets.left, 0, 0, systemInsets.bottom);
@@ -553,6 +564,7 @@ public class DrawerController extends ViewController<Void> implements View.OnCli
     TdlibManager.instance().global().addAccountListener(this);
     TdlibManager.instance().global().addCountersListener(this);
     TdlibManager.instance().global().addTokenStateListener(this);
+    TdlibManager.instance().global().addResolvableProblemAvailabilityListener(this);
 
     return contentView;
   }
@@ -569,6 +581,7 @@ public class DrawerController extends ViewController<Void> implements View.OnCli
     TdlibManager.instance().global().removeAccountListener(this);
     TdlibManager.instance().global().removeCountersListener(this);
     TdlibManager.instance().global().removeTokenStateListener(this);
+    TdlibManager.instance().global().removeResolvableProblemAvailabilityListener(this);
   }
 
   @Override
@@ -842,11 +855,13 @@ public class DrawerController extends ViewController<Void> implements View.OnCli
         return true;
       }
       if (itemId == R.id.btn_addAccount) {
-        context.currentTdlib().getTesterLevel(level -> {
-          if (Config.ALLOW_DEBUG_DC || level >= Tdlib.TesterLevel.MIN_LEVEL_FOR_DEBUG_DC) {
-            context.currentTdlib().ui().addAccount(context, true, true);
+        final int pressId = ++addAccountPressId;
+        context.currentTdlib().getTesterLevel(level -> runOnUiThreadOptional(() -> {
+          if (pressId == addAccountPressId &&
+            (Config.ALLOW_DEBUG_DC || level >= Tdlib.TesterLevel.MIN_LEVEL_FOR_DEBUG_DC)) {
+            addAccountOptions = showAddAccountOptions();
           }
-        });
+        }));
       }
       return false;
     }
@@ -856,6 +871,35 @@ public class DrawerController extends ViewController<Void> implements View.OnCli
     }
     touchHelper.startDrag(holder);
     return false;
+  }
+
+  private int addAccountPressId;
+  private @Nullable SettingsWrap addAccountOptions;
+
+  private @Nullable SettingsWrap showAddAccountOptions () {
+    return showSettings(new SettingsWrapBuilder(R.id.btn_addAccount)
+      .setRawItems(new ListItem[] {
+        new ListItem(
+          ListItem.TYPE_CHECKBOX_OPTION,
+          R.id.btn_tdlib_newAuthKey,
+          0,
+          "New auth_key_id",
+          false
+        ),
+        new ListItem(
+          ListItem.TYPE_CHECKBOX_OPTION,
+          R.id.btn_tdlib_debugDatacenter,
+          0,
+          "Debug",
+          true
+        )
+      })
+      .setIntDelegate((id, result) -> {
+        boolean isDebug = result.get(R.id.btn_tdlib_debugDatacenter) != 0;
+        boolean forceNew = result.get(R.id.btn_tdlib_newAuthKey) != 0;
+        context.currentTdlib().ui().addAccount(context, true, isDebug, forceNew);
+      })
+      .setSaveStr(R.string.AddAccount));
   }
 
   @Override
@@ -895,6 +939,13 @@ public class DrawerController extends ViewController<Void> implements View.OnCli
     } else if (viewId == R.id.btn_savedMessages) {
       openSavedMessages();
     } else if (viewId == R.id.btn_addAccount) {
+      SettingsWrap options = addAccountOptions;
+      addAccountOptions = null;
+      addAccountPressId++;
+      // The release of the long press that opened the options
+      if (options != null && !options.window.isWindowHidden() && !options.window.isDestroyed()) {
+        return;
+      }
       context.currentTdlib().ui().addAccount(context, true, false);
       /*case R.id.btn_logout: {
         logoutOnClose = true;
@@ -907,6 +958,10 @@ public class DrawerController extends ViewController<Void> implements View.OnCli
       if (v instanceof TogglerView) {
         boolean value = Settings.instance().toggleProxySetting(Settings.PROXY_FLAG_ENABLED);
         setProxyEnabled(value);
+        ViewController<?> c = context.navigation().getCurrentStackItem();
+        if (value && c != null) {
+          context.currentTdlib().ui().requestLocalNetworkAccess(c);
+        }
       } else {
         context.currentTdlib().ui().openProxySettings(context.navigation().getCurrentStackItem(), false);
       }

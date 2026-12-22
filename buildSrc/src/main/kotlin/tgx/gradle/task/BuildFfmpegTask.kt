@@ -9,6 +9,48 @@ import java.io.ByteArrayOutputStream
 
 private const val TAG = "FFmpeg"
 
+// Decoding and scaling of video keep FFmpeg's -O3, the rest of it is built for size
+private val SPEED_OBJECTS = listOf(
+  "libavcodec/h26%.o",
+  "libavcodec/mpeg%.o",
+  "libavcodec/ituh263dec.o",
+  "libavcodec/gifdec.o",
+  "libavcodec/lzw.o",
+  "libavcodec/libvpxdec.o",
+  "libavcodec/%dsp.o",
+  "libavcodec/%idct.o",
+  "libavcodec/jrevdct.o",
+  "libavcodec/me_cmp.o",
+  "libavcodec/error_resilience.o",
+  "libavcodec/rl.o",
+  "libavcodec/cabac.o",
+  "libavcodec/golomb.o",
+  "libavcodec/startcode.o",
+  "libavcodec/decode.o",
+  "libavcodec/get_buffer.o",
+  "libavcodec/packet.o",
+  "libavcodec/pthread%.o",
+  "libavcodec/aarch64/%.o",
+  "libavcodec/arm/%.o",
+  "libavcodec/x86/%.o",
+  "libavutil/frame.o",
+  "libavutil/buffer.o",
+  "libavutil/mem.o",
+  "libavutil/refstruct.o",
+  "libavutil/imgutils.o",
+  "libswscale/swscale.o",
+  "libswscale/hscale.o",
+  "libswscale/hscale_fast_bilinear.o",
+  "libswscale/vscale.o",
+  "libswscale/slice.o",
+  "libswscale/input.o",
+  "libswscale/output.o",
+  "libswscale/yuv2rgb.o",
+  "libswscale/aarch64/%.o",
+  "libswscale/arm/%.o",
+  "libswscale/x86/%.o"
+)
+
 @CacheableTask
 abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
   @get:InputDirectory
@@ -51,9 +93,10 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
     val sysroot = requireDir(prebuilt.resolve(
       "sysroot"
     ))
-    val androidApiLevel = (Sdk.VARIANTS.values.firstOrNull() {
+    val sdkVariant = Sdk.VARIANTS.values.firstOrNull() {
       it.flavor == flavor
-    } ?: fatal("Unknown flavor: $flavor")).minSdk
+    } ?: fatal("Unknown flavor: $flavor")
+    val androidApiLevel = sdkVariant.minSdk
 
     val extraParams = mutableListOf<String>()
     val cFlags = mutableListOf(
@@ -66,6 +109,8 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
       "-fvisibility-inlines-hidden",
       "-fno-strict-aliasing",
       "-fomit-frame-pointer",
+      "-fstack-protector-strong",
+      "-D_FORTIFY_SOURCE=2",
       "-flto=full",
       "-fno-fast-math",
       "-ftree-vectorize",
@@ -108,6 +153,9 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
       "arm64-v8a" -> {
         ndkAbi = "aarch64-linux-android"
         cFlags += "-march=armv8-a"
+        if (sdkVariant.usesBranchProtection) {
+          cFlags += "-mbranch-protection=standard"
+        }
         extraParams.addAll(arrayOf(
           "--disable-x86asm",
           "--enable-neon"
@@ -149,11 +197,10 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
           "-mpopcnt",
           "-fPIC"
         ))
+        // FFmpeg assembles its x86 code only by nasm, which the NDK lacks
         extraParams.addAll(arrayOf(
           "--enable-x86asm",
-          "--x86asmexe=${requireFile(
-            prebuilt.resolveNdkBinary("bin/yasm")
-          ).toPosixPath()}"
+          "--x86asmexe=${File(resolveBinary("nasm", msys2Dir)).toPosixPath()}"
         ))
       }
       "x86" -> {
@@ -174,6 +221,10 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
       else -> {
         fatal("Unsupported abi: $abi")
       }
+    }
+    if (!sdkVariant.isLegacy) {
+      // Video stickers from GIFs of keyboards, encoded by libvpx of calls, which legacy lacks
+      extraParams += "--enable-muxer=webm"
     }
     val cc = "${requireFile(prebuilt.resolveNdkBinary(
       "bin/clang"
@@ -210,9 +261,6 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
       "CPP" to cxx,
 
       "ASFLAGS" to "-D__ANDROID__",
-      "YASM" to requireFile(
-        prebuilt.resolveNdkBinary("bin/yasm")
-      ).toPosixPath(),
 
       "STRIP" to requireFile(
         prebuilt.resolveNdkBinary("bin/llvm-strip")
@@ -248,6 +296,14 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
         fatal("Unreachable")
     }
 
+    val speedFlags = build.resolve("tgx-speed.mak")
+    val speedObjects = when (abi) {
+      // Frames of GIFs are converted there by the C of swscale, which has no SIMD for them
+      "armeabi-v7a", "x86" -> SPEED_OBJECTS + "libswscale/rgb2rgb.o"
+      else -> SPEED_OBJECTS
+    }
+    speedFlags.writeText(speedObjects.joinToString("") { "$it: CFLAGS += -O3\n" })
+
     val commands = linkedMapOf(
       "configure" to arrayOf(
         *resolveScript(configure, msys2Dir),
@@ -273,9 +329,9 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
         "--enable-stripping",
         "--enable-cross-compile",
         "--enable-pic",
+        "--optflags=-Os",
         "--disable-shared",
         "--enable-static",
-        "--enable-small",
         "--extra-cflags=$cppFlags",
         "--extra-ldflags=${
           ldFlags.joinToString(" ")
@@ -292,10 +348,19 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
         "--disable-network",
         "--disable-zlib",
         "--disable-avdevice",
+        // Experimental backends of swscale, used only by SWS_UNSTABLE
+        "--disable-unstable",
+        // Otherwise the MP4 demuxer parses boxes of immersive audio
+        "--disable-iamf",
         "--disable-debug",
         "--disable-programs",
         "--enable-runtime-cpudetect",
         "--enable-pthreads",
+        // Limits of decoders, see tgx_ff_posix_memalign in gif.cpp
+        "--malloc-prefix=tgx_ff_",
+        // configure refuses assembly without aligned allocations, which it finds by linking a
+        // call to them, and only the app defines them; no program is linked otherwise
+        "--extra-ldexeflags=-Wl,--defsym=tgx_ff_posix_memalign=main",
 
         "--enable-hwaccels",
         "--disable-vulkan",
@@ -324,14 +389,20 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
         ).map {
           "--enable-demuxer=$it"
         }.toTypedArray(),
+        // The GIF demuxer gives raw data, which only its parser splits into frames
+        "--enable-parser=gif",
         *extraParams.toTypedArray()
       ),
       "make" to arrayOf(
         resolveBinary("make", msys2Dir),
+        "-f", "Makefile",
+        "-f", speedFlags.name,
         "-j${Runtime.getRuntime().availableProcessors()}"
       ),
       "install" to arrayOf(
         resolveBinary("make", msys2Dir),
+        "-f", "Makefile",
+        "-f", speedFlags.name,
         "-j${Runtime.getRuntime().availableProcessors()}",
         "install"
       )

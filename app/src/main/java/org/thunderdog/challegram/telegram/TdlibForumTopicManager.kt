@@ -124,8 +124,10 @@ class TdlibForumTopicManager(private val tdlib: Tdlib) :
       }
     }
     // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-    return find(key)?.also {
-      observer.onTopicFound(key, it.value!!, true)
+    return find(key)?.also { entry ->
+      if (!entry.isNotFound) {
+        entry.value?.let { observer.onTopicFound(key, it, true) }
+      }
     }
   }
 

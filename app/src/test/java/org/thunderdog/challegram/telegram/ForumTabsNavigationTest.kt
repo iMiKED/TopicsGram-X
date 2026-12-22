@@ -20,6 +20,29 @@ class ForumTabsNavigationTest {
     payload: Boolean = false
   ) = ForumNavigation.openTabs(isForum, hasTabs, topic, thread, scheduled, filter, payload)
 
+  @Test fun serverModeChangesDoNotDropTheTopicPanelForSidebarForums() {
+    val group = TdApi.Supergroup()
+    assertEquals(ForumNavigation.Mode.NONE, ForumNavigation.mode(null))
+    group.hasForumSidebar = true
+    assertEquals(ForumNavigation.Mode.NONE, ForumNavigation.mode(group))
+    group.isForum = true
+    group.hasForumSidebar = false
+    assertEquals(ForumNavigation.Mode.LIST, ForumNavigation.mode(group))
+    group.hasForumTabs = true
+    assertEquals(ForumNavigation.Mode.TABS, ForumNavigation.mode(group))
+    assertTrue(ForumNavigation.mode(group).usesTopicPanel())
+    group.hasForumTabs = false
+    group.hasForumSidebar = true
+    val mode = ForumNavigation.mode(group)
+    assertEquals(ForumNavigation.Mode.SIDEBAR, mode)
+    assertTrue(tabs(hasTabs = mode.usesTopicPanel(), topic = forum))
+    assertTrue(tabs(hasTabs = mode.usesTopicPanel(), topic = null))
+    assertFalse(tabs(hasTabs = mode.usesTopicPanel(), topic = forum, scheduled = true))
+    assertFalse(group.hasForumTabs)
+    group.hasForumSidebar = false
+    assertFalse(ForumNavigation.mode(group).usesTopicPanel())
+  }
+
   @Test fun tabbedForumAllowsCommonStreamAndExplicitForumTopic() {
     for (topic in eligibleTopics) assertTrue(tabs(topic = topic))
   }

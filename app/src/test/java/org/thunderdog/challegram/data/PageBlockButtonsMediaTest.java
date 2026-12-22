@@ -61,4 +61,21 @@ public class PageBlockButtonsMediaTest {
     assertTrue(source("util/text/TextWrapper.java").contains(
       "if(textMediaListener==null)thrownewIllegalStateException();text.notifyMediaChanged(null);"));
   }
+
+  @Test public void narrowListPreservesArticleDirectionEvenWithoutALayout () throws Exception {
+    String block = source("data/PageBlockRichText.java");
+    assertTrue(block.contains("Texttext=this.text.prepare(textMaxWidth);"));
+    assertTrue(block.contains("this.isFullyRtl=articleRtl||(text!=null&&text.isFullyRtl());"));
+  }
+
+  @Test public void styledBitmapIconsRetainButtonTintAndProgressFade () throws Exception {
+    String keyboard = source("data/TGInlineKeyboard.java");
+    assertTrue(keyboard.contains("textColor=styled?Theme.getColor(ColorId.botButtonText):"));
+    assertTrue(keyboard.contains("if(styled||useBubbleMode){paint=progressFactor==0f?" +
+      "Paints.getInlineBubbleIconPaint(textColor):" +
+      "Paints.getPorterDuffPaint(ColorUtils.alphaColor(1f-progressFactor,textColor));"));
+    assertTrue(keyboard.contains("Icons.drawBitmap(c,R.drawable.telegram_mini_app_12," +
+      "dirtyRect.right-icon.getMinimumWidth()-padding,dirtyRect.top+padding,Paints.getPorterDuffPaint(textColor));"));
+    assertTrue(keyboard.contains("view.drawBotButtonEmoji(c,index,iconX,cy+(buttonHeight-size)/2,textColor);"));
+  }
 }

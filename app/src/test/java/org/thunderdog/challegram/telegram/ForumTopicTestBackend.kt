@@ -35,6 +35,11 @@ internal class ForumTopicTestBackend : ForumTopicStore.Backend {
     }
   }
   override fun send(request: TdApi.Function<*>, callback: Client.ResultHandler) {
+    if (request is TdApi.GetForumTopics) {
+      check(request.iconCustomEmojiId == 0L && !request.excludeOpen && !request.excludeClosed) {
+        "Topic pagination must include all icons and both open and closed topics"
+      }
+    }
     val call = Call(request, callback::onResult)
     calls.add(call)
     immediateResponse?.invoke(request)?.let { call.reply(it) }

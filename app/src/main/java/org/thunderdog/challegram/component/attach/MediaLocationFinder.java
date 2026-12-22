@@ -108,7 +108,12 @@ public class MediaLocationFinder {
       }
     };
 
-    tdlib.client().send(new TdApi.SearchPublicChat(tdlib.getVenueSearchBotUsername()), handler);
+    String username = tdlib.getVenueSearchBotUsername();
+    if (username == null || username.isEmpty()) {
+      handler.onResult(new TdApi.Error(404, "VENUE_SEARCH_BOT_UNAVAILABLE"));
+    } else {
+      tdlib.client().send(new TdApi.SearchPublicChat(username), handler);
+    }
     return handler;
   }
 

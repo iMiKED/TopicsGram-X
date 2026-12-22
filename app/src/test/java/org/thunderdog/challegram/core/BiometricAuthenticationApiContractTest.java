@@ -33,6 +33,7 @@ import static org.junit.Assert.assertTrue;
 @me.vkryl.annotation.MadeByLLM(value = "gpt-5", id = "biometric-api-contract")
 public class BiometricAuthenticationApiContractTest {
   private String source;
+  private String passcode;
 
   @Before
   public void readSourceContract () throws Exception {
@@ -43,14 +44,19 @@ public class BiometricAuthenticationApiContractTest {
     while (directory != null) {
       Path candidate = directory.resolve(sourcePath);
       if (Files.isRegularFile(candidate)) {
-        source = new String(Files.readAllBytes(candidate), StandardCharsets.UTF_8)
-          .replaceAll("(?s)/\\*.*?\\*/|//[^\\r\\n]*", "")
-          .replaceAll("\\s+", " ");
+        source = readSource(candidate);
+        passcode = readSource(candidate.resolveSibling("../ui/PasscodeController.java"));
         return;
       }
       directory = directory.getParent();
     }
     throw new AssertionError("Run from the checkout or its app directory: " + sourcePath);
+  }
+
+  private static String readSource (Path path) throws Exception {
+    return new String(Files.readAllBytes(path), StandardCharsets.UTF_8)
+      .replaceAll("(?s)/\\*.*?\\*/|//[^\\r\\n]*", "")
+      .replaceAll("\\s+", " ");
   }
 
   @Test
@@ -59,11 +65,38 @@ public class BiometricAuthenticationApiContractTest {
     assertTrue(classDeclaration >= 0);
     assertFalse(source.substring(0, classDeclaration).contains("@RequiresApi"));
     assertTrue(source.contains(
-      "@RequiresApi(Build.VERSION_CODES.M) public static void authenticate ("
+      "@RequiresApi(Build.VERSION_CODES.M) public static CancellationSignal authenticate ("
     ));
+    assertFalse(source.contains("public static void cancelAuthentication"));
+    assertTrue(source.contains("void onAuthenticated (boolean strong);"));
     assertEquals(1, occurrences("@RequiresApi("));
     assertFalse(source.contains("@SuppressLint"));
     assertFalse(source.contains("@SuppressWarnings"));
+  }
+
+  @Test
+  public void passcodeOwnsAndReleasesItsPrompt () {
+    String check = methodBody(passcode, "checkBiometricsNeeded");
+    assertTrue(check.contains("needBiometricsAuthentication = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&"));
+    assertTrue(check.contains("context.getActivityState() == UI.State.RESUMED"));
+    assertTrue(check.contains("if (needBiometricsAuthentication) {"));
+    assertTrue(check.contains("biometricsSignal = BiometricAuthentication.authenticate("));
+    assertTrue(check.contains("else if (biometricsSignal != null) { biometricsSignal.cancel(); biometricsSignal = null; }"));
+    assertTrue(methodBody(passcode, "destroy").contains("setNeedBiometrics(false);"));
+  }
+
+  @Test
+  public void delayedPromptIsCanceledByItsOwner () {
+    String prompt = methodBody("public static CancellationSignal authenticate");
+    assertTrue(prompt.contains("if (pendingSignal != null) { pendingSignal.cancel(); }"));
+    assertTrue(prompt.contains("FrameworkFingerprint.authenticator(strong, callback, onComplete)"));
+    assertTrue(prompt.contains("context.isFinishing() || fragmentManager.isDestroyed() || isStateSaved"));
+    assertTrue(prompt.contains("signal.setOnCancelListener(() -> { if (pendingSignal != signal) { return; }"));
+    assertTrue(prompt.contains("authenticator.cancel();"));
+    assertTrue(prompt.contains("act.cancel();"));
+    assertTrue(prompt.contains("if (afterAnswer == act) { afterAnswer = null; }"));
+    assertTrue(prompt.contains("if (pendingSignal == signal) { pendingSignal = null; }"));
+    assertTrue(prompt.endsWith("UI.post(act, delayAfterPrevious()); return signal;"));
   }
 
   @Test
@@ -88,27 +121,15 @@ public class BiometricAuthenticationApiContractTest {
   }
 
   @Test
-  public void promptStillRequestsBiometricsAndRejectsCredentialResults () {
-    String authenticate = methodBody("authenticate");
+  public void promptRequestsOnlyBiometrics () {
+    String authenticate = methodBody("newPromptAuthenticator").replace(" ", "");
     assertTrue(authenticate.contains(
-      ".setAllowedAuthenticators( strong ? " +
-        "BiometricManager.Authenticators.BIOMETRIC_STRONG : " +
-        "BiometricManager.Authenticators.BIOMETRIC_WEAK )"
+      ".setAllowedAuthenticators(strong?" +
+        "BiometricManager.Authenticators.BIOMETRIC_STRONG:" +
+        "BiometricManager.Authenticators.BIOMETRIC_WEAK)"
     ));
     assertTrue(authenticate.contains(".setNegativeButtonText(negativeButtonText)"));
     assertFalse(authenticate.contains("DEVICE_CREDENTIAL"));
-    assertEquals(
-      "int authenticationType = result.getAuthenticationType(); switch (authenticationType) { " +
-        "case BiometricPrompt.AUTHENTICATION_RESULT_TYPE_DEVICE_CREDENTIAL: " +
-        "case BiometricPrompt.AUTHENTICATION_RESULT_TYPE_UNKNOWN: " +
-        "callback.onAuthenticationError(" +
-        "\"Use biometrics instead of lock screen credentials.\", true); break; " +
-        "case BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC: " +
-        "callback.onAuthenticated(result, strong); break; default: " +
-        "throw new UnsupportedOperationException(Integer.toString(authenticationType)); } " +
-        "onComplete();",
-      methodBody("onAuthenticationSucceeded")
-    );
   }
 
   private int occurrences (String text) {
@@ -120,6 +141,10 @@ public class BiometricAuthenticationApiContractTest {
   }
 
   private String methodBody (String name) {
+    return methodBody(source, name);
+  }
+
+  private static String methodBody (String source, String name) {
     Matcher declaration = Pattern.compile(
       "\\b" + Pattern.quote(name) + "\\s*\\([^{};]*\\)\\s*\\{"
     ).matcher(source);

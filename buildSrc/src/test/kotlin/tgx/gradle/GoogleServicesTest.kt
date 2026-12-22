@@ -1,5 +1,6 @@
 package tgx.gradle
 
+import org.gradle.api.GradleException
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -59,8 +60,41 @@ class GoogleServicesTest {
   }
 
   @Test fun refusesToGenerateValuesForAnUnknownClient() {
-    assertThrows(org.gradle.api.GradleException::class.java) {
+    assertThrows(GradleException::class.java) {
       googleServicesValues(fixture(), "com.example.unknown")
+    }
+  }
+
+  @Test fun missingPackageCannotSelectAnotherClient() {
+    val file = fixture()
+    file.writeText(file.readText().replace("\"package_name\": \"com.example.product.debug\"", ""))
+    assertFalse(hasGoogleServicesClient(file, "com.example.product.debug"))
+    assertFalse(hasGoogleServicesClient(file, ""))
+    assertEquals("release-app", googleServicesValues(file, "com.example.product")["google_app_id"])
+    assertThrows(GradleException::class.java) {
+      googleServicesValues(file, "com.example.product.debug")
+    }
+  }
+
+  @Test fun noAndroidClientsMeansNoMessaging() {
+    val file = temporary.newFile("empty.json").apply { writeText("{}") }
+    assertFalse(hasGoogleServicesClient(file, "com.example.product"))
+    assertThrows(GradleException::class.java) {
+      googleServicesValues(file, "com.example.product")
+    }
+  }
+
+  @Test fun malformedJsonDoesNotPrintConfiguration() {
+    val file = temporary.newFile("broken.json").apply {
+      writeText("""{"client":[{"private":"fixture-that-must-not-be-logged"}""")
+    }
+    val failure = assertThrows(GradleException::class.java) {
+      hasGoogleServicesClient(file, "com.example.product")
+    }
+    assertEquals("Invalid Google Services JSON in broken.json", failure.message)
+    assertNull(failure.cause)
+    assertThrows(GradleException::class.java) {
+      googleServicesValues(file, "com.example.product")
     }
   }
 

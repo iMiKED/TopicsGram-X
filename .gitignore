@@ -17,7 +17,7 @@ obj
 /captures
 /local.properties
 
-/tests/*/checks
+/tests
 
 libc++_shared.so
 app/src/test/python/__pycache__/

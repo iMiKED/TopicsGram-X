@@ -294,7 +294,7 @@ public class TdlibNotificationHelper implements Iterable<TdlibNotificationGroup>
 
   public void onNotificationChannelGroupReset (long accountUserId) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      if (tdlib.notifications().resetChannelCache(accountUserId)) {
+      if (context.resetChannelCache(accountUserId)) {
         rebuild();
       }
     }
@@ -333,7 +333,7 @@ public class TdlibNotificationHelper implements Iterable<TdlibNotificationGroup>
       long accountUserId = tdlib.myUserId(true);
       // Only channels made already: this makes none, e.g. when the data of an account that logs
       // out is dropped and its channels are deleted
-      TdlibNotificationChannelGroup channelGroup = tdlib.notifications().getExistingChannelCache();
+      TdlibNotificationChannelGroup channelGroup = context.getExistingChannelCache();
       if (accountUserId != 0 && channelGroup != null) {
         try {
           for (TdlibNotificationGroup group : this) {
@@ -364,7 +364,7 @@ public class TdlibNotificationHelper implements Iterable<TdlibNotificationGroup>
   @RequiresApi(Build.VERSION_CODES.O)
   public String findCommonChannelId (int category) throws TdlibNotificationChannelGroup.ChannelCreationFailureException {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      TdlibNotificationChannelGroup channelGroup = tdlib.notifications().getChannelCache();
+      TdlibNotificationChannelGroup channelGroup = context.getChannelCache();
       android.app.NotificationChannel channel = null;
       List<TdlibNotification> notifications = lastNotifications(category, true);
       if (notifications != null && !notifications.isEmpty()) {
@@ -513,40 +513,25 @@ public class TdlibNotificationHelper implements Iterable<TdlibNotificationGroup>
     retainIcons();
   }
 
-  public long findSingleChatId () {
-    if (!groups.isEmpty()) {
-      long singleChatId = 0;
-      for (TdlibNotificationGroup group : groups.values()) {
-        long chatId = group.getChatId();
-        if (singleChatId == 0)
-          singleChatId = chatId;
-        else if (singleChatId != chatId)
-          return 0;
-      }
-      return singleChatId;
-    }
-    return 0;
-  }
-
-  public long findSingleMessageId (long chatId) {
-    TdlibNotificationGroup oldestGroup = null;
-    for (TdlibNotificationGroup group : groups.values()) {
-      if (group.getChatId() == chatId) {
-        if (oldestGroup == null || oldestGroup.firstNotificationId() > group.firstNotificationId()) {
-          oldestGroup = group;
-        }
+  TdlibNotificationRoute summaryRoute (Iterable<TdlibNotification> visible) {
+    TdlibNotificationRoute.Summary summary = new TdlibNotificationRoute.Summary();
+    TdlibNotificationGroup oldest = null;
+    for (TdlibNotification notification : visible) {
+      TdlibNotificationGroup group = notification.group();
+      summary.include(group.getChatId(), notification.findMessage());
+      if (oldest == null || oldest.firstNotificationId() > group.firstNotificationId()) {
+        oldest = group;
       }
     }
-    return oldestGroup != null ? oldestGroup.findTargetMessageId() : 0;
+    long chatId = summary.singleChatId();
+    return summary.target(
+      chatId != 0 && oldest != null ? oldest.findTargetMessageId() : 0,
+      chatId != 0 && tdlib.isForum(chatId)
+    );
   }
 
   public boolean needPreview (@NonNull TdlibNotificationGroup group) {
-    // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-    return allowNotificationPreview() && tdlib.notifications().isShowPreviewEnabled(
-      group.getChatId(),
-      group.isMention()
-    );
-    // endregion
+    return allowNotificationPreview() && context.isShowPreviewEnabled(group.getChatId(), group.isMention());
   }
 
   // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
@@ -556,26 +541,22 @@ public class TdlibNotificationHelper implements Iterable<TdlibNotificationGroup>
   ) {
     return notification != null && allowNotificationPreview() &&
       notification.allowContentPreview() &&
-      (notification.isForumMessage() || needPreview(group));
+      (notification.isForumMessage() ?
+        context.isForumPreviewEnabled(notification.findMessage(), group.isMention()) : needPreview(group));
   }
   // endregion
 
   public boolean needContentPreview (@NonNull TdlibNotificationGroup group) {
-    // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-    return allowNotificationPreview() && tdlib.notifications().needContentPreview(
-      group.getChatId(),
-      group.isMention()
-    );
-    // endregion
+    return allowNotificationPreview() && context.needContentPreview(group.getChatId(), group.isMention());
   }
 
   public boolean needContentPreview (@NonNull TdlibNotificationGroup group, @Nullable TdlibNotification notification) {
     // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
     return notification != null && allowNotificationPreview() &&
-      tdlib.notifications().needContentPreview(
+      context.needContentPreview(
         group.getChatId(),
         group.isMention(),
-        notification.isForumMessage() ? notification.allowContentPreview() : null
+        notification.isForumMessage() ? needPreview(group, notification) : null
       ) &&
       notification.needContentPreview();
     // endregion
@@ -646,9 +627,8 @@ public class TdlibNotificationHelper implements Iterable<TdlibNotificationGroup>
   }
 
   private boolean canNotify (long chatId) {
-    final TdlibNotificationManager notifications = tdlib.notifications();
     return tdlib.chatNotificationsEnabled(chatId) || (tdlib.isMultiChat(chatId) && !(
-      notifications.areMentionsDisabled(chatId) && notifications.arePinnedMessagesDisabled(chatId)
+      context.areMentionsDisabled(chatId) && context.arePinnedMessagesDisabled(chatId)
     ));
   }
 

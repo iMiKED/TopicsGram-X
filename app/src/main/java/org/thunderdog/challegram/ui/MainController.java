@@ -1335,6 +1335,7 @@ public class MainController extends ViewPagerController<Void> implements Menu, M
   }
 
   private boolean notificationsRequested;
+  private static boolean localNetworkAccessChecked;
 
   private void showAnnoyingAlertsForCompliance (boolean fromAppResume) {
     if (Config.ENABLE_TEST_HOOKS) {
@@ -1353,12 +1354,19 @@ public class MainController extends ViewPagerController<Void> implements Menu, M
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && granted) {
             tdlib.notifications().onNotificationPermissionGranted();
           }
-          syncContacts(null);
+          syncContacts(this::checkLocalNetworkAccess);
         })) {
-          syncContacts(null);
+          syncContacts(this::checkLocalNetworkAccess);
         }
       }
     }, null, 1000L));
+  }
+
+  private void checkLocalNetworkAccess () {
+    if (!localNetworkAccessChecked) {
+      localNetworkAccessChecked = true;
+      tdlib.ui().requestLocalNetworkAccess(this, true);
+    }
   }
 
   @Override
@@ -2038,8 +2046,12 @@ public class MainController extends ViewPagerController<Void> implements Menu, M
       if (uri == null) {
         throw new IllegalArgumentException("uri == null");
       }
+      Uri card = Uri.parse(uri.toString());
+      if (U.isInternalUri(card)) {
+        throw new IllegalArgumentException("Tried to share internal file: " + uri);
+      }
       ContentResolver cr = UI.getContext().getContentResolver();
-      try (InputStream stream = cr.openInputStream(uri)) {
+      try (InputStream stream = cr.openInputStream(card)) {
         if (stream == null) {
           throw new IllegalArgumentException("stream == null (vcard)");
         }
@@ -2206,10 +2218,10 @@ public class MainController extends ViewPagerController<Void> implements Menu, M
       return false;
     }
 
-    String filePath = U.tryResolveFilePath(uri);
+    String filePath = U.resolveSharedFilePath(uri);
 
-    if (StringUtils.isEmpty(filePath)) {
-      throw new IllegalArgumentException("filePath cannot be resolved for type " + mimeType + ", uri: " + uri);
+    if (filePath == null) {
+      throw new IllegalArgumentException("Tried to share internal file: " + uri);
     }
 
     if (mimeType.isEmpty()) {

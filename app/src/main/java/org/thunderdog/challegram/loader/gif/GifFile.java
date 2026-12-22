@@ -14,8 +14,6 @@
  */
 package org.thunderdog.challegram.loader.gif;
 
-import android.os.SystemClock;
-
 import androidx.annotation.IntDef;
 import androidx.annotation.NonNull;
 
@@ -30,6 +28,7 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import me.vkryl.core.BitwiseUtils;
 import me.vkryl.core.StringUtils;
@@ -40,6 +39,9 @@ public class GifFile {
   public static final int TYPE_WEBM = 2;
   public static final int TYPE_TG_LOTTIE = 3;
 
+  // Telegram makes video stickers 512 on the longer side and emoji 100x100
+  public static final int MAX_VIDEO_STICKER_SIZE = 576, MAX_VIDEO_EMOJI_SIZE = 128;
+
   public static final int FIT_CENTER = 1;
   public static final int CENTER_CROP = 2;
 
@@ -49,6 +51,7 @@ public class GifFile {
   public static final int FLAG_UNIQUE = 1 << 3;
   public static final int FLAG_DECODE_LAST_FRAME = 1 << 4;
   public static final int FLAG_HIGH_PRIORITY_FOR_DECODE = 1 << 5;
+  public static final int FLAG_KEEPS_TRANSPARENCY = 1 << 6;
 
   private static final String KEY_PREFIX_DEBUG = "debug_";
   private static final String KEY_PREFIX_UNIQUE_ID = "unique_";
@@ -78,8 +81,10 @@ public class GifFile {
   private int vibrationPattern = Emoji.VIBRATION_PATTERN_NONE;
   private int fitzpatrickType;
   private double startMediaTimestamp;
+  private int maxSourceSize;
 
-  private final long creationTime;
+  private static final AtomicLong lastInstanceId = new AtomicLong();
+  private final long instanceId;
 
   public GifFile (Tdlib tdlib, TdApi.Animation gif) {
     this(tdlib, gif.animation,
@@ -100,17 +105,23 @@ public class GifFile {
 
   public GifFile (Tdlib tdlib, TdApi.Sticker sticker) {
     this(tdlib, sticker.sticker, sticker.format);
+    if (sticker.fullType.getConstructor() == TdApi.StickerFullTypeCustomEmoji.CONSTRUCTOR) {
+      this.maxSourceSize = MAX_VIDEO_EMOJI_SIZE;
+    }
   }
 
   public GifFile (Tdlib tdlib, TdApi.File file, TdApi.StickerFormat format) {
     this(tdlib, file, toFileType(format));
+    if (format.getConstructor() == TdApi.StickerFormatWebm.CONSTRUCTOR) {
+      this.maxSourceSize = MAX_VIDEO_STICKER_SIZE;
+    }
   }
 
   public GifFile (Tdlib tdlib, TdApi.File file, int type) {
     this.tdlib = tdlib;
     this.file = file;
     this.type = type;
-    this.creationTime = SystemClock.uptimeMillis();
+    this.instanceId = lastInstanceId.incrementAndGet();
   }
 
   public boolean isLottie () {
@@ -139,6 +150,24 @@ public class GifFile {
 
   public double getStartMediaTimestamp () {
     return startMediaTimestamp;
+  }
+
+  public int getMaxSourceSize () {
+    return maxSourceSize;
+  }
+
+  public void setMaxSourceSize (int maxSourceSize) {
+    this.maxSourceSize = maxSourceSize;
+  }
+
+  public boolean keepsTransparency () {
+    return BitwiseUtils.hasFlag(flags, FLAG_KEEPS_TRANSPARENCY);
+  }
+
+  public void setKeepsTransparency (boolean keepsTransparency) {
+    // Of a GIF shown where it's not an animation, e.g. a sticker: an animation is black there,
+    // as the MP4 that the server makes of it. A flag, so that the two have decoders of their own
+    this.flags = BitwiseUtils.setFlag(flags, FLAG_KEEPS_TRANSPARENCY, keepsTransparency);
   }
 
   public interface FrameChangeListener {
@@ -392,6 +421,7 @@ public class GifFile {
   }
 
   private String key;
+  private boolean keyHasFileId;
 
   @Override
   public int hashCode () {
@@ -401,7 +431,7 @@ public class GifFile {
   protected final StringBuilder makeCommonKey (StringBuilder b) {
     b.append(tdlib != null ? tdlib.id() : TdlibAccount.NO_ID);
     b.append('_');
-    b.append(getFileId());
+    keyHasFileId = TD.appendFileKey(b, file);
     if (flags != 0) {
       b.append(',').append(flags);
     }
@@ -412,7 +442,7 @@ public class GifFile {
       b.append(",f").append(fitzpatrickType);
     }
     if (isUnique() || (isPlayOnce() && StringUtils.isEmpty(playOnceId))) {
-      b.append(",o").append(creationTime);
+      b.append(",o").append(instanceId);
     } else if (isPlayOnce()) {
       b.append(",p").append(playOnceId);
     }
@@ -424,6 +454,12 @@ public class GifFile {
 
   protected String makeGifKey () {
     return makeCommonKey(new StringBuilder()).toString();
+  }
+
+  public final boolean isKeyOfInstance () {
+    // The key, once built, tells whether it has the id of the file
+    toString();
+    return keyHasFileId;
   }
 
   @Override

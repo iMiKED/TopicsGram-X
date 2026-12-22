@@ -13,6 +13,34 @@ class TaskFunctionsTest {
   val temporary = TemporaryFolder()
 
   @Test
+  fun msysToolsMustComeFromUsrBin() {
+    val root = temporary.newFolder("msys64")
+    val compilerBin = root.resolve("ucrt64/bin")
+    check(compilerBin.mkdirs())
+    compilerBin.resolve("msys-2.0.dll").writeText("")
+    assertThrows(GradleException::class.java) { validateMsys2Dir(root) }
+    val tools = root.resolve("usr/bin")
+    check(tools.mkdirs())
+    assertThrows(GradleException::class.java) { validateMsys2Dir(root) }
+    tools.resolve("msys-2.0.dll").writeText("")
+    assertEquals(tools, validateMsys2Dir(root))
+  }
+
+  @Test
+  fun ndkBinaryAndConfigurePathsMatchTheHost() {
+    val prebuilt = temporary.newFolder("prebuilt")
+    val clang = prebuilt.resolveNdkBinary("bin/clang")
+    if (isWindowsHost()) {
+      assertEquals(prebuilt.resolve("bin/clang.exe"), clang)
+      assertEquals("/d/SDK/ndk/bin/clang.exe",
+        java.io.File("D:\\SDK\\ndk").resolveNdkBinary("bin/clang").toPosixPath())
+    } else {
+      assertEquals(prebuilt.resolve("bin/clang"), clang)
+      assertEquals(clang.absolutePath, clang.toPosixPath())
+    }
+  }
+
+  @Test
   fun fileComparisonHandlesEmptyEqualAndDifferentContent() {
     val a = temporary.newFile("a")
     val b = temporary.newFile("b")

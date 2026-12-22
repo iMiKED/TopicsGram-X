@@ -16,6 +16,7 @@ package org.thunderdog.challegram.ui;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.SparseIntArray;
@@ -35,6 +36,7 @@ import org.thunderdog.challegram.R;
 import org.thunderdog.challegram.U;
 import org.thunderdog.challegram.component.base.SettingView;
 import org.thunderdog.challegram.config.Config;
+import org.thunderdog.challegram.config.Device;
 import org.thunderdog.challegram.core.Background;
 import org.thunderdog.challegram.core.Lang;
 import org.thunderdog.challegram.data.TD;
@@ -43,6 +45,7 @@ import org.thunderdog.challegram.navigation.DoubleHeaderView;
 import org.thunderdog.challegram.navigation.SettingsWrap;
 import org.thunderdog.challegram.navigation.SettingsWrapBuilder;
 import org.thunderdog.challegram.navigation.ViewController;
+import org.thunderdog.challegram.telegram.CallProblems;
 import org.thunderdog.challegram.telegram.GlobalTokenStateListener;
 import org.thunderdog.challegram.telegram.Tdlib;
 import org.thunderdog.challegram.telegram.TdlibAccount;
@@ -434,6 +437,27 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
     }
   }
 
+  private static String toTokenType (@Nullable TdApi.DeviceToken deviceToken) {
+    if (deviceToken == null) {
+      return "null";
+    }
+    switch (deviceToken.getConstructor()) {
+      case TdApi.DeviceTokenFirebaseCloudMessaging.CONSTRUCTOR: {
+        // A legacy token is "<instance id>:APA91b...", a Firebase Installation ID has no colon
+        String token = ((TdApi.DeviceTokenFirebaseCloudMessaging) deviceToken).token;
+        return token.indexOf(':') != -1 ? "Legacy FCM token" : "Firebase Installation ID";
+      }
+      case TdApi.DeviceTokenHuaweiPush.CONSTRUCTOR:
+        return "Huawei Push Kit token";
+      case TdApi.DeviceTokenSimplePush.CONSTRUCTOR:
+        return "Simple Push endpoint";
+      default: {
+        Td.assertDeviceToken_de4a4f61();
+        throw Td.unsupported(deviceToken);
+      }
+    }
+  }
+
   @Override
   protected void onCreateView (Context context, CustomRecyclerView recyclerView) {
     checkLogSize(false);
@@ -519,6 +543,12 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
               view.setData("Unknown");
               break;
           }
+        } else if (itemId == R.id.btn_secret_pushTokenType) {
+          if (tdlib.context().getTokenState() == TdlibManager.TokenState.OK) {
+            view.setData(toTokenType(tdlib.context().getToken()));
+          } else {
+            view.setData("Unknown");
+          }
         } else if (itemId == R.id.btn_secret_pushConfig) {
           String configuration = DeviceTokenRetrieverInstance.get().getConfiguration();
           view.setData(!StringUtils.isEmpty(configuration) ? configuration : "Unavailable");
@@ -549,6 +579,9 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
           }
         } else if (itemId == R.id.btn_secret_dontReadMessages) {
           view.getToggler().setRadioEnabled(Settings.instance().dontReadMessages(), isUpdate);
+        } else if (itemId == R.id.btn_secret_resetLogoutTokens) {
+          int count = Settings.instance().getAuthenticationTokensList().size();
+          view.setData(count == 1 ? "1 token" : count + " tokens");
         } else if (itemId == R.id.btn_log_files) {
           final boolean isEnabled = !Log.isCapturing() && filesLoaded && !isDeleting && logFiles != null && !logFiles.isEmpty();
           if (isUpdate) {
@@ -722,6 +755,14 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
         }
         items.add(new ListItem(ListItem.TYPE_VALUED_SETTING_COMPACT, R.id.btn_secret_pushToken, 0, "Token", false));
         items.add(new ListItem(ListItem.TYPE_SEPARATOR_FULL));
+        items.add(new ListItem(
+          ListItem.TYPE_VALUED_SETTING_COMPACT,
+          R.id.btn_secret_pushTokenType,
+          0,
+          "Type",
+          false
+        ));
+        items.add(new ListItem(ListItem.TYPE_SEPARATOR_FULL));
         items.add(new ListItem(ListItem.TYPE_VALUED_SETTING_COMPACT, R.id.btn_secret_pushStats, 0, "Packages received", false));
         items.add(new ListItem(ListItem.TYPE_SEPARATOR_FULL));
         items.add(new ListItem(ListItem.TYPE_VALUED_SETTING_COMPACT, R.id.btn_secret_pushDate, 0, "Last received on", false));
@@ -813,6 +854,14 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
               items.add(new ListItem(ListItem.TYPE_SEPARATOR_FULL));
               items.add(new ListItem(ListItem.TYPE_SETTING, R.id.btn_secret_sendAllChangeLogs, 0, "Send all change logs", false));
             }
+            items.add(new ListItem(ListItem.TYPE_SEPARATOR_FULL));
+            items.add(new ListItem(
+              ListItem.TYPE_VALUED_SETTING_COMPACT,
+              R.id.btn_secret_resetLogoutTokens,
+              0,
+              "Reset logout tokens",
+              false
+            ));
           }
 
           if (testerLevel >= Tdlib.TesterLevel.CREATOR) {
@@ -866,6 +915,14 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
           if (items.size() > initialSize)
             items.add(new ListItem(ListItem.TYPE_SEPARATOR_FULL));
           items.add(new ListItem(ListItem.TYPE_RADIO_SETTING, R.id.btn_secret_disableNetwork, 0, "Force disable network", Settings.instance().forceDisableNetwork()));
+        }
+        if (testerLevel >= Tdlib.TesterLevel.ADMIN &&
+          Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          if (items.size() > initialSize) {
+            items.add(new ListItem(ListItem.TYPE_SEPARATOR_FULL));
+          }
+          items.add(new ListItem(ListItem.TYPE_SETTING, R.id.btn_fullScreenAlerts, 0,
+            Device.IS_SAMSUNG ? R.string.FullScreenAlerts : R.string.FullScreenNotifications));
         }
         if (Config.QR_AVAILABLE) {
           if (testerLevel >= Tdlib.TesterLevel.ADMIN || Settings.instance().needDisableQrProcessing()) {
@@ -1041,6 +1098,7 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
   public void onTokenStateChanged (int newState, @Nullable String error, @Nullable Throwable fullError) {
     runOnUiThreadOptional(() -> {
       adapter.updateValuedSettingById(R.id.btn_secret_pushToken);
+      adapter.updateValuedSettingById(R.id.btn_secret_pushTokenType);
     });
   }
 
@@ -1120,7 +1178,8 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
     } else if (viewId == R.id.btn_update) {
       Intents.openSelfGooglePlay();
     } else if (viewId == R.id.btn_shareError) {
-      Intents.shareText(U.getUsefulMetadata(null) + "\n" + crash.message);
+      String details = U.getUsefulMetadata(null) + "\n" + crash.message;
+      Intents.shareText(TD.toExpandableQuoteCopyText(details));
     } else if (viewId == R.id.btn_eraseDatabase) {
       if (isErasingData)
         return;
@@ -1284,6 +1343,8 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
       Settings.instance().forceRevokeAllFeaturePrompts();
     } else if (viewId == R.id.btn_secret_forceTdlibRestarts) {
       TdlibManager.instance().setForceTdlibRestarts(adapter.toggleView(v));
+    } else if (viewId == R.id.btn_fullScreenAlerts) {
+      CallProblems.openSettings(context, CallProblems.Type.FULL_SCREEN_INTENT_DENIED);
     } else if (viewId == R.id.btn_secret_forceTcpInCalls) {
       Settings.instance().setForceTcpInCalls(adapter.toggleView(v));
     } else if (viewId == R.id.btn_test_database) {
@@ -1452,6 +1513,13 @@ public class SettingsBugController extends RecyclerViewController<SettingsBugCon
       Settings.instance().removeScrollPositions(tdlib.accountId(), null);
     } else if (viewId == R.id.btn_secret_sendAllChangeLogs) {
       tdlib.checkChangeLogs(false, true);
+    } else if (viewId == R.id.btn_secret_resetLogoutTokens) {
+      showConfirm(
+        "Reset logout tokens?", "Reset", R.drawable.baseline_delete_24, OptionColor.RED, () -> {
+          Settings.instance().resetAuthenticationTokens();
+          adapter.updateValuedSettingById(R.id.btn_secret_resetLogoutTokens);
+        }
+      );
     } else if (viewId == R.id.btn_secret_readAllChats) {
       showConfirm(Lang.getString(R.string.ReadAllChatsInfo), null, () ->
         tdlib.readAllChats(ChatPosition.CHAT_LIST_MAIN, readCount ->

@@ -14,7 +14,7 @@ import org.gradle.kotlin.dsl.*
 import tgx.gradle.*
 import tgx.gradle.source.AppBuildVersionSource
 import tgx.gradle.source.KeystoreSource
-import tgx.test.configureMinSdkCheck
+import tgx.gradle.task.configureMinSdkCheck
 import java.io.File
 
 @Suppress("UnstableApiUsage")
@@ -89,7 +89,11 @@ open class ModulePlugin : Plugin<Project> {
 
     val androidExt = project.extensions.getByName("android")
     if (androidExt !is TestExtension && !project.path.startsWith(":tests:")) {
-      project.configureMinSdkCheck()
+      if (project.rootDir.resolve("tests/.git").exists()) {
+        project.pluginManager.apply("tgx-tests-module")
+      } else {
+        project.configureMinSdkCheck()
+      }
     }
     val keystore = config?.keystorePropertiesPath?.let { keystorePropertiesPath ->
       project.providers.of(KeystoreSource::class) {
@@ -157,6 +161,7 @@ open class ModulePlugin : Plugin<Project> {
                   "-DANDROID_PLATFORM=android-${selectedMinSdk}",
                   "-DANDROID_MIN_SDK_VERSION=${selectedMinSdk}",
                   "-DANDROID_STL=c++_shared",
+                  "-DTGX_BRANCH_PROTECTION=${if (variant.usesBranchProtection) "ON" else "OFF"}",
                   "-DTGX_FLAVOR=${variant.flavor}"
                 )
                 sourceSets.getByName(variant.flavor) {

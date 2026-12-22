@@ -33,7 +33,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.InputType;
-import android.text.SpannableString;
 import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
 import android.text.style.ClickableSpan;
@@ -215,6 +214,7 @@ import org.thunderdog.challegram.telegram.Tdlib;
 import org.thunderdog.challegram.telegram.TdlibAccount;
 import org.thunderdog.challegram.telegram.TdlibCache;
 import org.thunderdog.challegram.telegram.TdlibManager;
+import org.thunderdog.challegram.telegram.TdlibSendQueue;
 import org.thunderdog.challegram.telegram.TdlibSettingsManager;
 import org.thunderdog.challegram.telegram.TdlibUi;
 import org.thunderdog.challegram.theme.ColorId;
@@ -232,6 +232,7 @@ import org.thunderdog.challegram.tool.Strings;
 import org.thunderdog.challegram.tool.UI;
 import org.thunderdog.challegram.tool.Views;
 import org.thunderdog.challegram.ui.camera.CameraAccessImageView;
+import org.thunderdog.challegram.unsorted.Passcode;
 import org.thunderdog.challegram.unsorted.Settings;
 import org.thunderdog.challegram.unsorted.Test;
 import org.thunderdog.challegram.util.CancellableResultHandler;
@@ -319,11 +320,13 @@ public class MessagesController extends ViewController<MessagesController.Argume
   TdlibCache.SupergroupDataChangeListener, TdlibCache.BasicGroupDataChangeListener, TdlibCache.SecretChatDataChangeListener,
   TdlibCache.UserDataChangeListener,
   TdlibCache.UserStatusChangeListener,
+  TdlibSendQueue.PreparingListener,
   FactorAnimator.Target,
   StickerSuggestionAdapter.Callback,
   MediaViewDelegate,
   ForceTouchView.PreviewDelegate,
   Settings.VideoModePreferenceListener,
+  Settings.SettingsChangeListener,
   RecordAudioVideoController.RecordStateListeners,
   ViewPager.OnPageChangeListener, ViewPagerTopView.OnItemClickListener,
   TGMessage.SelectableDelegate, GlobalAccountListener, EmojiToneHelper.Delegate, ComplexHeaderView.Callback, LiveLocationHelper.Callback, CreatePollController.Callback,
@@ -455,9 +458,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
       TdApi.MessageSendOptions sendOptions = Td.newSendOptions(new TdApi.MessageSchedulingStateSendWhenOnline());
       send(sendOptions, true);
     } else if (viewId == R.id.btn_sendScheduled) {
-      tdlib.ui().pickSchedulingState(this, sendOptions -> {
-        send(sendOptions, true);
-      }, getChatId(), false, false, null, null);
+      pickSendDate((options, disableMarkdown) -> send(options, true));
     } else if (viewId == R.id.btn_sendNoMarkdown) {
       if (isEditingMessage()) {
         saveMessage(false);
@@ -485,14 +486,112 @@ public class MessagesController extends ViewController<MessagesController.Argume
 
   public void pickDateOrProceed (@NonNull TdApi.MessageSendOptions initialSendOptions, TdlibUi.SimpleSendCallback sendCallback) {
     if (initialSendOptions.schedulingState == null && areScheduledOnly()) {
-      tdlib().ui().showScheduleOptions(this, getChatId(), false, (modifiedSendOptions, disableMarkdown) -> {
-        if (!isDestroyed()) {
-          sendCallback.onSendRequested(modifiedSendOptions, disableMarkdown);
-        }
-      }, null, null);
+      tdlib.ui().showScheduleOptions(this, getChatId(), false, guardSchedule(sendCallback),
+        initialSendOptions, null);
     } else {
       sendCallback.onSendRequested(initialSendOptions, false);
     }
+  }
+
+  static final class SendScope {
+    final Object epoch;
+    final long revision;
+    final boolean fromAll, scheduled;
+
+    SendScope (Object epoch, long revision, boolean fromAll, boolean scheduled) {
+      this.epoch = epoch;
+      this.revision = revision;
+      this.fromAll = fromAll;
+      this.scheduled = scheduled;
+    }
+
+    boolean matches (Object draftEpoch, long inputEditRevision) {
+      return epoch == draftEpoch && revision == inputEditRevision;
+    }
+
+    boolean clearCloudDraft (boolean queued) {
+      return !queued && !fromAll && !scheduled;
+    }
+
+    // ReplyInfo.withTopic inherits a reply's thread for sending. Only an explicitly viewed
+    // thread gets typing. In All, a same-chat forum reply takes priority over General.
+    static @Nullable TdApi.MessageTopic typingTopic (
+      @Nullable TdApi.MessageTopic viewed, @Nullable TdApi.MessageTopic sameChatReply,
+      @Nullable TdApi.MessageTopic fallback
+    ) {
+      if (viewed != null) {
+        return viewed;
+      }
+      return sameChatReply instanceof TdApi.MessageTopicForum ||
+        sameChatReply instanceof TdApi.MessageTopicDirectMessages ? sameChatReply : fallback;
+    }
+  }
+
+  // setArguments() always rotates the epoch, even when the same controller, chat and arguments
+  // are reused. Capture it before any read, scheduling menu or queue, not in the final callback.
+  private final class PendingSend {
+    final SendScope scope = captureSendScope();
+    final Arguments openedChat = getArguments();
+    final long chatId = getChatId();
+    final @Nullable ReplyInfo replyInfo;
+    final @Nullable TdApi.InputMessageReplyTo replyTo;
+    final @Nullable TdApi.MessageTopic sentTopic;
+
+    PendingSend (@Nullable ReplyInfo replyInfo) {
+      this.replyInfo = replyInfo;
+      this.replyTo = replyInfo != null ? replyInfo.toInputMessageReply() : null;
+      this.sentTopic = getMessageTopicId(replyInfo);
+    }
+
+    boolean isCurrent () {
+      return !isDestroyed() && !accountDataCleared && draftEpoch == scope.epoch &&
+        getArguments() == openedChat && getChatId() == chatId && areScheduledOnly() == scope.scheduled &&
+        isForumTabsAll() == scope.fromAll && (inputView == null || !inputView.isInputDestroyed());
+    }
+
+    boolean isOpen () {
+      return isCurrent() && context().navigation().getStack().indexOf(MessagesController.this) != -1;
+    }
+
+    boolean matchesInput () {
+      if (!isCurrent() || !scope.matches(draftEpoch, inputEditRevision) || isEditingMessage()) {
+        return false;
+      }
+      ReplyInfo current = getCurrentReplyId();
+      return (replyInfo == null ? current == null : replyInfo.equals(current)) &&
+        Td.equalsTo(sentTopic, getMessageTopicId(current));
+    }
+
+    void sendAfterRead (Runnable send) {
+      UI.post(() -> {
+        if (isOpen() && !showForumTopicRestriction(null, sentTopic)) {
+          if (matchesInput()) {
+            closeSentReply(replyInfo);
+          }
+          send.run();
+        }
+      });
+    }
+  }
+
+  private List<InlineResult<?>> currentAttachments () {
+    return hasAttachedFiles() ? attachedFiles.getCurrentItems() : Collections.emptyList();
+  }
+
+  private TdlibUi.SimpleSendCallback guardSchedule (TdlibUi.SimpleSendCallback callback) {
+    PendingSend pending = new PendingSend(getCurrentReplyId());
+    List<InlineResult<?>> selection = new ArrayList<>(currentAttachments());
+    return (options, disableMarkdown) -> {
+      if (pending.isOpen() && pending.matchesInput() && selection.equals(currentAttachments())) {
+        callback.onSendRequested(options, disableMarkdown);
+      }
+    };
+  }
+
+  public void pickSendDate (TdlibUi.SimpleSendCallback callback) {
+    TdlibUi.SimpleSendCallback guarded = guardSchedule(callback);
+    tdlib.ui().pickSchedulingState(this, options -> guarded.onSendRequested(options, false),
+      getChatId(), false, false, null, null);
   }
 
   @Override
@@ -1847,12 +1946,21 @@ public class MessagesController extends ViewController<MessagesController.Argume
 
   private void addStaticListeners () {
     Settings.instance().addVideoPreferenceChangeListener(this);
+    Settings.instance().addNewSettingsListener(this);
     context().getRecordAudioVideoController().addRecordStateListener(this);
   }
 
   public void removeStaticListeners () {
     Settings.instance().removeVideoPreferenceChangeListener(this);
+    Settings.instance().removeNewSettingsListener(this);
     context().getRecordAudioVideoController().removeRecordStateListener(this);
+  }
+
+  @Override
+  public void onSettingsChanged (long newSettings, long oldSettings) {
+    if (BitwiseUtils.hasFlag(newSettings ^ oldSettings, Settings.SETTING_FLAG_WRAP_CODE_BLOCKS)) {
+      manager.rebuildLayouts();
+    }
   }
 
   @Override
@@ -2243,7 +2351,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
         } else if (isEditingMessage()) {
           saveMessage(true);
         } else if (areScheduled) {
-          tdlib.ui().showScheduleOptions(this, getChatId(), false, (modifiedSendOptions, disableMarkdown) -> send(modifiedSendOptions), null, null);
+          pickDateOrProceed(Td.newSendOptions(), (options, disableMarkdown) -> send(options));
         } else {
           send(null);
         }
@@ -2299,19 +2407,26 @@ public class MessagesController extends ViewController<MessagesController.Argume
       }
 
       final TdApi.FormattedText caption = inputView != null ? inputView.getOutputText(applyMarkdown) : null;
-      final ArrayList<InlineResult<?>> selectedItems = attachedFiles.getCurrentItems();
+      final TdApi.FormattedText typedText =
+        inputView != null ? inputView.getOutputText(false) : null;
+      final List<InlineResult<?>> documents = new ArrayList<>();
+      final List<InlineResult<?>> audio = new ArrayList<>();
 
       final ArrayList<MediaBottomFilesController.MusicEntry> musicEntries = new ArrayList<>();
       final ArrayList<String> files = new ArrayList<>();
+      final ArrayList<String> fileNames = new ArrayList<>();
 
-      for (InlineResult<?> result : selectedItems) {
+      for (InlineResult<?> result : new ArrayList<>(attachedFiles.getCurrentItems())) {
         switch (result.getType()) {
           case InlineResult.TYPE_AUDIO: {
+            audio.add(result);
             musicEntries.add((MediaBottomFilesController.MusicEntry) ((InlineResultCommon) result).getTag());
             break;
           }
           case InlineResult.TYPE_DOCUMENT: {
+            documents.add(result);
             files.add(result.getId());
+            fileNames.add(getFileName(result));
             break;
           }
         }
@@ -2320,70 +2435,62 @@ public class MessagesController extends ViewController<MessagesController.Argume
       if (musicEntries.isEmpty() && files.isEmpty()) {
         return;
       }
+      if (showAttachedFilesRestriction(musicEntries, files, fileNames, caption, sendOptions)) {
+        return;
+      }
 
-      final List<TdApi.Message> sentMessages = new ArrayList<>(selectedItems.size());
-      final ReplyInfo replyTo = getCurrentReplyId();
-      final ArrayList<TdApi.Function<?>> functions = new ArrayList<>();
-      final boolean[] isTimeout = new boolean[1];
-      final long chatId = getChatId();
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      final Object sendEpoch = draftEpoch;
-      final long sendRevision = inputEditRevision;
-      final boolean sendFromAll = isForumTabsAll();
-      final TdApi.MessageTopic sentTopic = getMessageTopicId(replyTo);
-      // endregion
+      final PendingSend pending = new PendingSend(getCurrentReplyId());
+      final AttachmentBatch<InlineResult<?>> batch = new AttachmentBatch<>(documents, audio);
+      final List<TdApi.Function<?>> music = musicEntries.isEmpty() ? null :
+        getSendMusicFunctions(sendButton, musicEntries, true, pending, files.isEmpty(), caption, sendOptions);
+      if (!musicEntries.isEmpty() && music == null) {
+        return;
+      }
 
+      final List<TdApi.Message> sentMessages = new ArrayList<>(batch.ordered.size());
+      final PendingSend[] cleared = new PendingSend[1];
       setIsSendingText(true);
       manager.setSentMessages(sentMessages);
       Runnable clearInputRunnable = () -> {
-        // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-        if (getChatId() == chatId && draftEpoch == sendEpoch && inputEditRevision == sendRevision) {
-          if (!ForumHistory.isForum(sentTopic)) {
-            clearInputAfterSend(true, true, replyTo, true, null, sendFromAll);
-            isTimeout[0] = true;
+        if (pending.isOpen() && pending.matchesInput()) {
+          // A forum draft or a reply cannot be reconstructed from caption text alone.
+          if (!pending.scope.fromAll && !ForumHistory.isForum(pending.sentTopic) && pending.replyInfo == null) {
+            clearSentFiles(batch.ordered);
+            clearInputAfterSend(pending, typedText, true);
+            finishSendingInput();
+            cleared[0] = new PendingSend(null);
           }
-        // endregion
           UI.showToast(Lang.getString(R.string.SlowFileAccess), Toast.LENGTH_LONG);
         }
       };
+      UI.post(clearInputRunnable, MathUtils.clamp(50 * batch.ordered.size(), 200, 500));
 
-      UI.post(clearInputRunnable, MathUtils.clamp(50 * selectedItems.size(), 200, 500));
-
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      final List<TdApi.Function<?>> musicFunctions = getSendMusicFunctions(
-        sendButton,
-        musicEntries,
-        true,
-        !musicEntries.isEmpty(),
-        caption,
-        sendOptions,
-        replyTo,
-        true
-      );
-      // endregion
-      sendFiles(sendButton, files, true, true, !musicEntries.isEmpty() && !files.isEmpty() ? null : caption, sendOptions, filesFunctions -> {
-        if (filesFunctions != null) {
-          functions.addAll(filesFunctions);
-        }
-        if (musicFunctions != null) {
-          functions.addAll(musicFunctions);
-        }
-        executeSendMessageFunctions(functions, sentMessages, sendOptions != null && sendOptions.schedulingState != null, success -> UI.post(() -> {
-          // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-          if (!isTimeout[0] && getChatId() == chatId && draftEpoch == sendEpoch) {
-            if (inputEditRevision == sendRevision) {
-              clearInputAfterSend(success, true, replyTo, true, sentTopic, sendFromAll);
-            } else {
-              manager.setSentMessages(null);
-              setIsSendingText(false);
-            }
-          // endregion
+      final boolean isSchedule = sendOptions != null && sendOptions.schedulingState != null;
+      sendFiles(sendButton, files, fileNames, true, pending, music == null ? caption : null,
+        sendOptions, music, functions -> {
+          if (!pending.isCurrent()) {
+            UI.cancel(clearInputRunnable);
+            return;
           }
-          UI.cancel(clearInputRunnable);
-        }));
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      }, replyTo, true);
-      // endregion
+          RunnableBool finish = success -> {
+            UI.cancel(clearInputRunnable);
+            if (cleared[0] != null) {
+              restoreRefusedFiles(cleared[0], batch.remaining(batch.ordered),
+                batch.sentCaption() ? null : typedText);
+            } else {
+              clearSentFiles(batch.accepted);
+              if (batch.sentCaption()) {
+                clearInputAfterSend(pending, typedText, true);
+              }
+              finishSendingInput();
+            }
+          };
+          if (functions == null || !pending.isOpen()) {
+            finish.runWithBool(false);
+            return;
+          }
+          executeSendMessageFunctions(pending, functions, sentMessages, batch, isSchedule, finish);
+        });
     } else {
       sendText(applyMarkdown, sendOptions);
     }
@@ -2691,6 +2798,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
     public Referrer referrer;
     public TdApi.InternalLinkTypeVideoChat videoChatOrLiveStreamInvitation;
     public TdApi.FormattedText fillDraft;
+    public boolean startCall;
 
     public long eventLogUserId;
 
@@ -2880,6 +2988,11 @@ public class MessagesController extends ViewController<MessagesController.Argume
       return this;
     }
 
+    public Arguments startCall (boolean startCall) {
+      this.startCall = startCall;
+      return this;
+    }
+
     public Arguments setOpenKeyboard (boolean openKeyboard) {
       this.openKeyboard = openKeyboard;
       return this;
@@ -2954,7 +3067,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
   }
 
   private void closeForumTopic () {
-    cancelChatActions();
+    invalidateSendContext();
     closeReplyForum();
     if (generalForumSubscription != null) {
       generalForumSubscription.close();
@@ -2968,7 +3081,15 @@ public class MessagesController extends ViewController<MessagesController.Argume
     forumInitialHistory = null;
     forumHistoryError = null;
     forumTopicContext = null;
+  }
+
+  private void invalidateSendContext () {
     draftEpoch = new Object();
+    setBroadcastAction(TdApi.ChatActionCancel.CONSTRUCTOR);
+    cancelChatActions();
+    if (inputView != null) {
+      inputView.cancelKeyboardInsertions();
+    }
     inputEditRevision = 0;
     manager.setSentMessages(null);
     setIsSendingText(false);
@@ -3085,6 +3206,10 @@ public class MessagesController extends ViewController<MessagesController.Argume
     // Keep the current history, reply and input while a server-side presentation flag changes.
     // Only user tab selection replaces its controller and starts another history.
     saveDraft();
+    if (getMessageTopicId() == null) {
+      // Whole chat and All have the same visible topic but different destinations and drafts.
+      invalidateSendContext();
+    }
     if (enabled) {
       forumTabsHost = new ForumTabsHost(tdlib, getChatId());
       forumTabsHost.attach(forumTabsObserver);
@@ -3595,6 +3720,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
   private boolean areScheduled;
   private Referrer referrer;
   private TdApi.InternalLinkTypeVideoChat voiceChatInvitation;
+  private boolean needStartCall;
   private TdApi.FormattedText fillDraft;
   private boolean openKeyboard;
 
@@ -3644,6 +3770,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
     this.areScheduled = args.areScheduled;
     this.referrer = args.referrer;
     this.voiceChatInvitation = args.videoChatOrLiveStreamInvitation;
+    this.needStartCall = args.startCall;
     this.previewSearchQuery = args.searchQuery;
     this.previewSearchSender = args.searchSender;
     this.previewSearchFilter = args.searchFilter;
@@ -3744,6 +3871,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
           obtainSilentMode()
         );
         tdlib.sendMessage(chat.id, topicId, null, sendOptions, new TdApi.InputMessageGame(start.getUserId(), start.getArgument()));
+        return;
       } else if (start.useDeepLinking()) {
         if (!ChatId.isUserChat(chat.id) || start.ignoreExplicitUserInteraction()) {
           tdlib.sendBotStartMessage(start.getUserId(), chat.id, start.getArgument());
@@ -3908,6 +4036,9 @@ public class MessagesController extends ViewController<MessagesController.Argume
         inputView.setTextChangedSinceChatOpened(true);
       }
       // endregion
+      if (tdlib.sendQueue().isPreparing(chat.id)) {
+        updateInputHint();
+      }
     }
     ignoreDraftLoad = false;
     discardAttachedFiles(false);
@@ -4207,7 +4338,9 @@ public class MessagesController extends ViewController<MessagesController.Argume
   }
 
   public void updateInputHint () {
-    if (inputView != null) {
+    if (inputView != null && chat != null && tdlib.sendQueue().isPreparing(chat.id)) {
+      inputView.setInputPlaceholder(Lang.getString(R.string.PreparingGif), null, 0);
+    } else if (inputView != null) {
       inputView.updateMessageHint(chat, messageThread, getCustomInputPlaceholder(), Config.NEED_SILENT_BROADCAST && silentButton != null ? silentButton.getIsSilent() : tdlib.chatDefaultDisableNotifications(getChatId()));
     }
   }
@@ -4818,7 +4951,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
           icons.append(R.drawable.baseline_strikethrough_s_24);
 
           ids.append(R.id.btn_monospace);
-          strings.append(R.string.TextFormatMonospace);
+          strings.append(R.string.TextFormatCode);
           icons.append(R.drawable.baseline_code_24);
 
           ids.append(R.id.btn_spoiler);
@@ -5158,6 +5291,12 @@ public class MessagesController extends ViewController<MessagesController.Argume
       if (voiceChatInvitation != null) {
         openVoiceChatInvitation(voiceChatInvitation);
         voiceChatInvitation = null;
+      }
+      if (needStartCall) {
+        needStartCall = false;
+        if (!Passcode.instance().isLockedAndVisible()) {
+          tdlib.context().calls().makeCall(this, tdlib.chatUserId(getChatId()), null);
+        }
       }
     }
     showMessageMenuTutorial();
@@ -6283,7 +6422,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
       MessageWithProperties message = getSingleSelectedMessage();
       TdApi.FormattedText formattedText = message != null ? Td.textOrCaption(message.message.content) : null;
       if (formattedText != null) {
-        UI.copyText(TD.toCharSequence(formattedText), R.string.CopiedText);
+        UI.copyText(TD.toCopyText(formattedText), R.string.CopiedText);
       }
       return;
     }
@@ -6345,11 +6484,11 @@ public class MessagesController extends ViewController<MessagesController.Argume
       //noinspection UnsafeOptInUsageError
       if (!Td.isEmpty(text)) {
         b.append('\n');
-        b.append(TD.toCharSequence(text));
+        b.append(TD.toCopyText(text));
       }
     }
 
-    UI.copyText(SpannableString.valueOf(b), R.string.CopiedMessages);
+    UI.copyText(b, R.string.CopiedMessages);
   }
 
   private boolean canCopySelectedMessages () {
@@ -7082,7 +7221,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
       } else if (id == R.id.btn_pauseFile) {
         TdApi.File file = TD.getFile(selectedMessage);
         if (file != null && file.local.isDownloadingActive && !tdlib.context().player().isPlayingFileId(file.id)) {
-          tdlib.files().cancelDownloadOrUploadFile(file.id, false, true);
+          tdlib.files().cancelDownloadOrUploadFile(file, false, true);
         }
         return true;
       } else if (id == R.id.btn_viewStatistics) {
@@ -7206,9 +7345,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
       return;
     float bottomButtonFactor = bottomBarVisible.getFloatValue();
     float detachFactor = scrollToBottomVisible.getFloatValue();
-    int barHeight = Screen.dp(48f) + extraBottomInset;
-    int baseY = needSearchControlsTranslate() ? (int) ((float) barHeight * MathUtils.clamp(searchControlsFactor)) : 0;
-    float fromY = bottomButtonFactor == 1f ? baseY : baseY + (int) ((float) barHeight * (1f - bottomButtonFactor));
+    float fromY = getBottomBarY();
     float alpha = (1f - 1f * detachFactor * (1f - bottomButtonFactor)) * (1f - searchControlsFactor);
     int moveBy = Screen.dp(74f) - Screen.dp(16f);
     float toY = -getButtonsOffset() - Screen.dp(16f) - moveBy - moveBy * mentionButtonFactor + (bottomWrap.getVisibility() == View.VISIBLE ? 0 : extraBottomInsetWithoutIme); //  -getReplyOffset() - (Screen.dp(74f) - Screen.dp(48f)) / 2f;
@@ -7221,6 +7358,39 @@ public class MessagesController extends ViewController<MessagesController.Argume
     if (bottomBar.getVisibility() != desiredVisibility) {
       bottomBar.setVisibility(desiredVisibility);
     }
+    final int bottomCover = getBottomCover();
+    if (this.bottomCover != bottomCover) {
+      this.bottomCover = bottomCover;
+      manager.invalidateStickyElements();
+    }
+  }
+
+  private float getBottomBarY () {
+    final float bottomButtonFactor = bottomBarVisible.getFloatValue();
+    final int barHeight = Screen.dp(48f) + extraBottomInset;
+    final int baseY = needSearchControlsTranslate() ?
+      (int) ((float) barHeight * MathUtils.clamp(searchControlsFactor)) : 0;
+    return bottomButtonFactor == 1f ? baseY :
+      baseY + (int) ((float) barHeight * (1f - bottomButtonFactor));
+  }
+
+  private int bottomCover;
+
+  public int getBottomCover () {
+    // The list ends above the bottom inset
+    if (bottomBar == null || bottomWrap == null || bottomWrap.getVisibility() == View.VISIBLE) {
+      return 0;
+    }
+    final int height = Screen.dp(48f);
+    final float detachFactor = scrollToBottomVisible.getFloatValue();
+    final float barCover = (height - getBottomBarY()) * (1f - detachFactor);
+    float searchCover = 0f;
+    if (searchControlsFactor > 0f) {
+      searchCover = needSearchControlsTranslate() ?
+        height - (Screen.dp(49f) + extraBottomInset) * (1f - searchControlsFactor) :
+        height * searchControlsFactor;
+    }
+    return Math.round(Math.max(0f, Math.min(height, Math.max(barCover, searchCover))));
   }
 
   private static final int ANIMATOR_BOTTOM_BUTTON = 12;
@@ -8064,10 +8234,18 @@ public class MessagesController extends ViewController<MessagesController.Argume
     }
   }
 
+  private SendScope captureSendScope () {
+    return new SendScope(draftEpoch, inputEditRevision, isForumTabsAll(), areScheduledOnly());
+  }
+
+  private boolean canRestoreDraft (SendScope scope) {
+    return scope.matches(draftEpoch, inputEditRevision) && !accountDataCleared && !isDestroyed() &&
+      inputView != null && !inputView.isInputDestroyed() && !isEditingMessage() && !areScheduledOnly();
+  }
+
   private void forceDraftReply (final TdApi.InputMessageReplyTo replyTo) {
     // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-    final Object epoch = draftEpoch;
-    final long revision = inputEditRevision;
+    final SendScope scope = captureSendScope();
     // endregion
     final long currentChatId = chat.id;
     final long replyToChatId, replyToMessageId;
@@ -8107,7 +8285,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
       // endregion
         foundMessage.getMessageWithProperties(msg -> runOnUiThreadOptional(() -> {
           // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-          if (draftEpoch != epoch || isDestroyed() || inputEditRevision != revision) {
+          if (!canRestoreDraft(scope)) {
             return;
           }
           // endregion
@@ -8120,16 +8298,14 @@ public class MessagesController extends ViewController<MessagesController.Argume
       if (foundReplyMessage != null) {
         runOnUiThreadOptional(() -> {
           // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-          if (draftEpoch == epoch && !isDestroyed() && inputEditRevision == revision &&
-            chat != null && chat.id == currentChatId) {
+          if (canRestoreDraft(scope) && chat != null && chat.id == currentChatId) {
           // endregion
             TdApi.DraftMessage draftMessage = getDraftMessage();
             TdApi.InputMessageReplyTo currentReplyTo = draftMessage != null ? draftMessage.replyTo : null;
             if (Td.equalsTo(replyTo, currentReplyTo)) {
               tdlib.getMessageProperties(foundReplyMessage, properties -> runOnUiThreadOptional(() -> {
                 // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-                if (properties != null && draftEpoch == epoch && !isDestroyed() &&
-                  inputEditRevision == revision && getDraftMessage() != null && Td.equalsTo(
+                if (properties != null && canRestoreDraft(scope) && getDraftMessage() != null && Td.equalsTo(
                   replyTo,
                   getDraftMessage().replyTo
                 )) {
@@ -8398,7 +8574,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
           return !Td.equalsTo(oldText, newText);
         }
         default: {
-          Td.assertMessageContent_cc875c63();
+          Td.assertMessageContent_e4738066();
           break;
         }
       }
@@ -8799,6 +8975,15 @@ public class MessagesController extends ViewController<MessagesController.Argume
             final boolean allowDocs = !tdlib.hasReplaceMediaRestriction(editContext.message, RightId.SEND_DOCS) && tdlib.getRestrictionStatus(chat, RightId.SEND_DOCS) == null;
             final boolean allowVideos = !tdlib.hasReplaceMediaRestriction(editContext.message, RightId.SEND_VIDEOS) && tdlib.getRestrictionStatus(chat, RightId.SEND_VIDEOS) == null;
             final boolean allowGifs = !tdlib.hasReplaceMediaRestriction(editContext.message, RightId.SEND_OTHER_MESSAGES) && tdlib.getRestrictionStatus(chat, RightId.SEND_OTHER_MESSAGES) == null;
+            final InlineResult<?> pickedFile = editContext.localPickedFile.inlineResult;
+            final boolean isMusic = pickedFile.getType() == InlineResult.TYPE_AUDIO;
+            final boolean canBeMedia = isMusic ? allowAudio : TD.getCombineMode(
+              pickedFile.getId(), getFileName(pickedFile), allowAudio, allowVideos, allowGifs
+            ) != TD.COMBINE_MODE_FILES;
+            if (!allowDocs && !canBeMedia) {
+              showRestriction(sendButton, Lang.getString(R.string.EditMediaRestricted));
+              return;
+            }
 
             Media.instance().post(() -> {
               // FIXME: hasSpoiler
@@ -8825,7 +9010,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
         break;
       }
       default: {
-        Td.assertMessageContent_cc875c63();
+        Td.assertMessageContent_e4738066();
         throw Td.unsupported(editContext.message.content);
       }
     }
@@ -9388,7 +9573,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
         switch (status.getStatusCode()) {
           case LocationSettingsStatusCodes.RESOLUTION_REQUIRED: {
             try {
-              status.startResolutionForResult(context(), Intents.ACTIVITY_RESULT_RESOLUTION);
+              status.startResolutionForResult(context(), Intents.ACTIVITY_RESULT_RESOLUTION_BOT);
             } catch (Throwable t) {
               getCustomCurrentLocation(destroyKeyboard, true, false);
             }
@@ -9448,7 +9633,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
 
   private void getCurrentLocation (final boolean destroyKeyboard, @Nullable GoogleApiClient client) {
     if (client != null && USE_GOOGLE_LOCATION) {
-      getCurrentLocationViaGoogleApiClient(destroyKeyboard, client);
+      getCurrentLocationViaGoogleApiClient(destroyKeyboard);
     } else {
       shareCurrentLocationViaManager(destroyKeyboard);
     }
@@ -9459,7 +9644,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
   private static final boolean USE_LAST_KNOWN_LOCATION = false;
 
   @SuppressWarnings("deprecation")
-  private void getCurrentLocationViaGoogleApiClient (final boolean destroyKeyboard, final @NonNull GoogleApiClient client) {
+  private void getCurrentLocationViaGoogleApiClient (final boolean destroyKeyboard) {
     final CancellableRunnable[] timeout = new CancellableRunnable[1];
     final boolean[] sent = new boolean[1];
     final LocationListener listener = location -> {
@@ -9479,20 +9664,15 @@ public class MessagesController extends ViewController<MessagesController.Argume
           } catch (Throwable t) {
             Log.w("Error removeLocationUpdates", t);
           }
-          Location location = null;
           try {
-            location = LocationServices.FusedLocationApi.getLastLocation(client);
-          } catch (SecurityException ignored) { }
-            catch (Throwable t) {
+            LocationServices.getFusedLocationProviderClient((Context) context())
+              .getLastLocation()
+              .addOnCompleteListener(task ->
+                shareLastLocation(destroyKeyboard, task.isSuccessful() ? task.getResult() : null)
+              );
+          } catch (Throwable t) {
             Log.w("getLastLocation error", t);
-          }
-          if (location == null && USE_LAST_KNOWN_LOCATION) {
-            location = U.getLastKnownLocation(context(), false);
-          }
-          if (location != null) {
-            shareCurrentLocation(destroyKeyboard, location);
-          } else {
-            getCustomCurrentLocation(destroyKeyboard, false, true);
+            shareLastLocation(destroyKeyboard, null);
           }
         }
       }
@@ -9508,6 +9688,17 @@ public class MessagesController extends ViewController<MessagesController.Argume
       Log.w("requestLocationUpdates error", t);
       sent[0] = true;
       shareCurrentLocationViaManager(destroyKeyboard);
+    }
+  }
+
+  private void shareLastLocation (boolean destroyKeyboard, @Nullable Location location) {
+    if (location == null && USE_LAST_KNOWN_LOCATION) {
+      location = U.getLastKnownLocation(context(), false);
+    }
+    if (location != null) {
+      shareCurrentLocation(destroyKeyboard, location);
+    } else {
+      getCustomCurrentLocation(destroyKeyboard, false, true);
     }
   }
 
@@ -10039,8 +10230,16 @@ public class MessagesController extends ViewController<MessagesController.Argume
           // TODO
           break;
         }
+        case TdApi.ChatActionBarBotInvite.CONSTRUCTOR: {
+          TdApi.ChatActionBarBotInvite botInvite = (TdApi.ChatActionBarBotInvite) actionBar;
+          items.add(newReportItem(chatId, false));
+          if (botInvite.canUnarchive) {
+            items.add(newUnarchiveItem(chatId));
+          }
+          break;
+        }
         default: {
-          Td.assertChatActionBar_eedc82ed();
+          Td.assertChatActionBar_8cc14ec5();
           throw Td.unsupported(actionBar);
         }
       }
@@ -10561,6 +10760,11 @@ public class MessagesController extends ViewController<MessagesController.Argume
           public void onWantsOpenTextFormattingKeyboard () {
             openEmojiKeyboard();
           }
+
+          @Override
+          public boolean allowTranslation () {
+            return !isSecretChat();
+          }
         });
 
         emojiLayout = emojiKeyboardFrameLayout.contentView.emojiLayout;
@@ -10852,6 +11056,29 @@ public class MessagesController extends ViewController<MessagesController.Argume
     return showRestriction(view, forumRestriction());
   }
 
+  public boolean showForumTopicRestriction (View view, @Nullable TdApi.MessageTopic destination) {
+    if (accountDataCleared || chat == null || isDestroyed()) {
+      return true;
+    }
+    // A keyboard insertion can have consumed its reply already. In All the active composer
+    // may now describe General or another reply, not the topic the keyboard item targets.
+    if (destination instanceof TdApi.MessageTopicForum) {
+      int id = ((TdApi.MessageTopicForum) destination).forumTopicId;
+      ForumTopicContext composer = composerForumContext();
+      if (composer == null || composer.topicId != id) {
+        TdlibForumTopicManager.Entry cached = tdlib.topics().find(
+          new TdlibForumTopicManager.Key(chat.id, id));
+        ForumTopicContext target = new ForumTopicContext(chat.id, id);
+        if (cached == null || !target.update(cached.value, null)) {
+          return showRestriction(view, Lang.getString(R.string.ForumTopicUnavailable));
+        }
+        return !target.canSend(tdlib.chatStatus(chat.id), TD.isSupergroup(chat.type)) &&
+          showRestriction(view, Lang.getString(R.string.ForumTopicClosed));
+      }
+    }
+    return showForumTopicRestriction(view);
+  }
+
   // endregion
   public boolean showSlowModeRestriction (View v, @Nullable TdApi.MessageSendOptions sendOptions) {
     // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
@@ -10880,7 +11107,14 @@ public class MessagesController extends ViewController<MessagesController.Argume
       } else if (view == null) {
         UI.showToast(restrictionText, Toast.LENGTH_SHORT);
       } else {
-        context().tooltipManager().builder(view).icon(R.drawable.baseline_warning_24).controller(this).show(tdlib, restrictionText).hideDelayed();
+        // A tooltip of the chat waits until it's focused, so one at a view of a screen above it,
+        // e.g. the camera, isn't tied to the chat
+        context().tooltipManager()
+          .builder(view)
+          .icon(R.drawable.baseline_warning_24)
+          .controller(isFocused() ? this : null)
+          .show(tdlib, restrictionText)
+          .hideDelayed();
       }
       return true;
     }
@@ -10895,6 +11129,123 @@ public class MessagesController extends ViewController<MessagesController.Argume
     // endregion
     CharSequence restrictionText = tdlib.buildRestrictionText(chat, rightId, defaultRes, specificRes, specificUntilRes);
     return showRestriction(view, restrictionText);
+  }
+
+  private boolean showAttachedFilesRestriction (
+    List<MediaBottomFilesController.MusicEntry> musicEntries,
+    List<String> files,
+    List<String> fileNames,
+    @Nullable TdApi.FormattedText caption,
+    TdApi.MessageSendOptions sendOptions
+  ) {
+    if (showSlowModeRestriction(sendButton, sendOptions)) {
+      return true;
+    }
+    if (!musicEntries.isEmpty() && showRestriction(sendButton, RightId.SEND_AUDIO)) {
+      return true;
+    }
+    if (showFilesRestriction(sendButton, files, fileNames)) {
+      return true;
+    }
+    int musicCount = musicEntries.size();
+    if (showSingleMessageRestriction(sendButton, files, fileNames, musicCount, true, sendOptions)) {
+      return true;
+    }
+    if (caption != null) {
+      String text = caption.text.trim();
+      int excessLength = text.codePointCount(0, text.length()) - tdlib.maxCaptionLength();
+      if (excessLength > 0) {
+        showBottomHint(Lang.pluralBold(R.string.EditMessageCaptionTooLong, excessLength), true);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static @Nullable String getFileName (InlineResult<?> result) {
+    // Paths of the system picker don't name files, unlike the names it gave
+    if (result.getId().startsWith("content://") && result instanceof InlineResultCommon) {
+      return ((InlineResultCommon) result).getTitle();
+    }
+    return null;
+  }
+
+  private int[] getCombineModes (List<String> files, @Nullable List<String> fileNames) {
+    boolean allowAudio = tdlib.getRestrictionStatus(chat, RightId.SEND_AUDIO) == null;
+    boolean allowVideos = tdlib.getRestrictionStatus(chat, RightId.SEND_VIDEOS) == null;
+    boolean allowGifs = tdlib.getRestrictionStatus(chat, RightId.SEND_OTHER_MESSAGES) == null;
+    int[] combineModes = new int[files.size()];
+    for (int i = 0; i < combineModes.length; i++) {
+      String path = files.get(i);
+      String fileName = fileNames != null ? fileNames.get(i) : null;
+      combineModes[i] = TD.getCombineMode(path, fileName, allowAudio, allowVideos, allowGifs);
+    }
+    return combineModes;
+  }
+
+  public boolean showFilesRestriction (
+    View view,
+    List<String> files,
+    @Nullable List<String> fileNames
+  ) {
+    if (tdlib.getRestrictionStatus(chat, RightId.SEND_DOCS) != null) {
+      for (int combineMode : getCombineModes(files, fileNames)) {
+        if (combineMode == TD.COMBINE_MODE_FILES) {
+          return showRestriction(view, RightId.SEND_DOCS);
+        }
+      }
+    }
+    return false;
+  }
+
+  public boolean showSendAsFileRestriction (View view, ImageGalleryFile file, boolean asFile) {
+    return asFile && !file.isVideo() && showRestriction(view, RightId.SEND_DOCS);
+  }
+
+  public boolean showSingleMessageRestriction (
+    View view,
+    List<String> files,
+    @Nullable List<String> fileNames,
+    int musicCount,
+    boolean needGroupMedia,
+    @Nullable TdApi.MessageSendOptions sendOptions
+  ) {
+    int[] musicCombineModes = new int[musicCount];
+    Arrays.fill(musicCombineModes, TD.COMBINE_MODE_AUDIO);
+    int messageCount =
+      TD.getMessageCount(getCombineModes(files, fileNames), needGroupMedia) +
+      TD.getMessageCount(musicCombineModes, needGroupMedia);
+    return messageCount > 1 && showSingleMessageRestriction(view, sendOptions);
+  }
+
+  public boolean showSingleMessageRestriction (
+    View view,
+    @Nullable TdApi.MessageSendOptions sendOptions
+  ) {
+    return showSingleMessageRestriction(view, sendOptions, R.string.SlowModeSingleMessage);
+  }
+
+  private boolean showSingleMessageRestriction (
+    View view,
+    @Nullable TdApi.MessageSendOptions sendOptions,
+    @StringRes int restrictionRes
+  ) {
+    return
+      isSingleMessageOnly(sendOptions) &&
+      showRestriction(view, Lang.getString(restrictionRes));
+  }
+
+  private boolean isSingleMessageOnly (@Nullable TdApi.MessageSendOptions sendOptions) {
+    // Slow mode lets one message or album through at a time, except scheduled ones and for admins
+    long chatId = getChatId();
+    boolean isScheduled = sendOptions != null && sendOptions.schedulingState != null;
+    if (isScheduled || !tdlib.isSupergroup(chatId)) {
+      return false;
+    }
+    long supergroupId = ChatId.toSupergroupId(chatId);
+    TdApi.SupergroupFullInfo info = tdlib.cache().supergroupFull(supergroupId, false);
+    TdApi.ChatMemberStatus status = tdlib.chatStatus(chatId);
+    return info != null && info.slowModeDelay != 0 && status != null && !TD.isAdmin(status);
   }
 
   private boolean sendContent (View view, @RightId int rightId, int defaultRes, int specificRes, int specificUntilRes, Future<ReplyInfo> replyToFuture, TdApi.MessageSendOptions initialSendOptions, Future<TdApi.InputMessageContent> content) {
@@ -11477,12 +11828,14 @@ public class MessagesController extends ViewController<MessagesController.Argume
     }
 
     long chatId = getChatId();
+    // Behind a keyboard GIF, the input isn't held, so what is typed after stays the draft
+    boolean isQueued = tdlib.sendQueue().isWaiting(chatId);
     final @Nullable ReplyInfo replyInfo = allowReply ? (clearInput ? getCurrentReplyId() : obtainReplyTo()) : null;
-    final TdApi.InputMessageReplyTo replyTo = replyInfo != null ? replyInfo.toInputMessageReply() : null;
+    final PendingSend pending = new PendingSend(replyInfo);
+    final boolean clearDraft = clearInput && pending.scope.clearCloudDraft(isQueued);
     final TdApi.LinkPreviewOptions linkPreviewOptions = allowLinkPreview ? obtainLinkPreviewOptions(false) : new TdApi.LinkPreviewOptions(
       true, "", false, false, false
     );
-    final TdApi.MessageTopic topicId = getMessageTopicId(replyInfo);
 
     TdApi.InputMessageContent content;
     if (allowDice && tdlib.shouldSendAsDice(msg)) {
@@ -11503,17 +11856,9 @@ public class MessagesController extends ViewController<MessagesController.Argume
       if (showRestriction(sendButton, RightId.SEND_OTHER_MESSAGES, disabledRes, restrictedRes, restrictedUntilRes)) {
         return;
       }
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      content = new TdApi.InputMessageDice(msg.text.trim(), clearInput && !isForumTabsAll());
-      // endregion
+      content = new TdApi.InputMessageDice(msg.text.trim(), clearDraft);
     } else {
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      content = new TdApi.InputMessageText(
-        msg,
-        linkPreviewOptions,
-        clearInput && !isForumTabsAll()
-      );
-      // endregion
+      content = new TdApi.InputMessageText(msg, linkPreviewOptions, clearDraft);
     }
 
     boolean forceUpdateOrderOfInstalledStickerSets = Settings.instance().getNewSetting(Settings.SETTING_FLAG_DYNAMIC_ORDER_EMOJI_PACKS);
@@ -11523,119 +11868,204 @@ public class MessagesController extends ViewController<MessagesController.Argume
       obtainSilentMode(),
       forceUpdateOrderOfInstalledStickerSets
     );
-    List<TdApi.Function<?>> functions = (List<TdApi.Function<?>>) (List<?>) TD.sendMessageText(chatId, topicId, replyTo, finalSendOptions, content, tdlib.maxMessageTextLength());
+    List<TdApi.Function<?>> functions = (List<TdApi.Function<?>>) (List<?>) TD.sendMessageText(
+      chatId, pending.sentTopic, pending.replyTo, finalSendOptions, content, tdlib.maxMessageTextLength());
 
-    if (showSlowModeRestriction(sendButton != null ? sendButton : inputView, finalSendOptions)) {
+    View view = sendButton != null ? sendButton : inputView;
+    if (showSlowModeRestriction(view, finalSendOptions)) {
+      return;
+    }
+    int tooLongRes = R.string.SlowModeTextTooLong;
+    if (functions.size() > 1 && showSingleMessageRestriction(view, finalSendOptions, tooLongRes)) {
       return;
     }
 
     if (clearInput) {
-      final List<TdApi.Message> sentMessages = new ArrayList<>(functions.size());
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      final Object sendEpoch = draftEpoch;
-      final long sendRevision = inputEditRevision;
-      final boolean sendFromAll = isForumTabsAll();
-      // endregion
-      setIsSendingText(true);
-      manager.setSentMessages(sentMessages);
-      executeSendMessageFunctions(functions, sentMessages, finalSendOptions.schedulingState != null, success -> {
-        // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-        if (draftEpoch == sendEpoch) {
-          if (inputEditRevision == sendRevision) {
-            clearInputAfterSend(
-              success,
-              allowReply,
-              replyInfo,
-              allowLinkPreview,
-              topicId,
-              sendFromAll
-            );
-          } else {
-            manager.setSentMessages(null);
-            setIsSendingText(false);
-          }
-        }
-        // endregion
-      });
-    } else {
+      final TdApi.FormattedText typedText = inputView != null ? inputView.getOutputText(false) : null;
+      if (!isQueued) {
+        final List<TdApi.Message> sentMessages = new ArrayList<>(functions.size());
+        setIsSendingText(true);
+        manager.setSentMessages(sentMessages);
+        executeSendMessageFunctions(pending, functions, sentMessages, null,
+          finalSendOptions.schedulingState != null, success -> {
+            if (success) {
+              clearInputAfterSend(pending, typedText, allowLinkPreview);
+            }
+            finishSendingInput();
+          });
+        return;
+      }
+      // Behind an IME slot we cannot hold the editor. The queued functions have clearDraft=false;
+      // consume only this input now, never the draft that may exist by the time they run.
+      clearInputAfterSend(pending, typedText, allowLinkPreview);
+    }
+    tdlib.sendQueue().send(chatId, () -> {
       for (TdApi.Function<?> function : functions) {
         tdlib.client().send(function, tdlib.messageHandler());
       }
-    }
+    });
   }
 
-  // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-  private void clearInputAfterSend (
-    boolean success,
-    boolean allowReply,
-    ReplyInfo replyTo,
-    boolean allowLinkPreview,
-    TdApi.MessageTopic sentTopic,
-    boolean sendFromAll
-  ) {
-  // endregion
-    if (!isDestroyed()) {
-      manager.setSentMessages(null);
-      if (success) {
-        // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-        if (sendFromAll) {
-          tdlib.settings().putLocalForumDraft(getChatId(), 0, null);
-        } else if (ForumHistory.isForum(sentTopic)) {
-          int topic = ((TdApi.MessageTopicForum) sentTopic).forumTopicId;
-          long chatId = getChatId();
-          byte[] local = tdlib.settings().putLocalForumDraft(chatId, topic, null);
-          ForumTopicContext composer = composerForumContext();
-          if (composer != null && composer.topicId == topic) {
-            composer.setLocalDraft(null);
-          }
-          tdlib.send(new TdApi.SetChatDraftMessage(chatId, sentTopic, null), (ok, error) -> {
-            if (ok != null) {
-              tdlib.settings().acknowledgeLocalForumDraft(chatId, topic, local);
-              tdlib.ui().post(() -> {
-                if (composer != null && composerForumContext() == composer) {
-                  composer.acknowledgeDraft(null);
-                }
-              });
+  private void finishSendingInput () {
+    manager.setSentMessages(null);
+    setIsSendingText(false);
+  }
+
+  private void clearInputAfterSend (PendingSend pending, @Nullable TdApi.FormattedText typedText,
+                                    boolean allowLinkPreview) {
+    if (!pending.matchesInput() || inputView == null ||
+      !Td.equalsTo(typedText, inputView.getOutputText(false), true)) {
+      return;
+    }
+    final TdApi.MessageTopic sentTopic = pending.sentTopic;
+    final long chatId = pending.chatId;
+    if (pending.scope.fromAll && !pending.scope.scheduled) {
+      // The local All draft never owns the outgoing topic's cloud draft.
+      tdlib.settings().putLocalForumDraft(chatId, 0, null);
+    } else if (!pending.scope.scheduled && ForumHistory.isForum(sentTopic)) {
+      int topic = ((TdApi.MessageTopicForum) sentTopic).forumTopicId;
+      byte[] local = tdlib.settings().putLocalForumDraft(chatId, topic, null);
+      ForumTopicContext composer = composerForumContext();
+      if (composer != null && composer.topicId == topic) {
+        composer.setLocalDraft(null);
+      }
+      tdlib.send(new TdApi.SetChatDraftMessage(chatId, sentTopic, null), (ok, error) -> {
+        if (ok != null) {
+          tdlib.settings().acknowledgeLocalForumDraft(chatId, topic, local);
+          tdlib.ui().post(() -> {
+            if (pending.isCurrent() && composer != null && composerForumContext() == composer) {
+              composer.acknowledgeDraft(null);
             }
           });
         }
-        // endregion
-        if (allowReply && replyTo != null && replyTo.equals(getCurrentReplyId())) {
-          // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-          // Do not checkpoint the just-sent text again while dismissing its reply bar.
-          closeReply(false, false);
-          // endregion
-        }
-        // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-        if (replyForumContext != null && ForumHistory.isForum(
-          sentTopic
-        ) && replyForumContext.topicId == ((TdApi.MessageTopicForum) sentTopic).forumTopicId) {
-          closeReplyForum();
-        }
-        // endregion
-        if (allowLinkPreview) {
-          obtainLinkPreviewOptions(true);
-        }
-        discardAttachedFiles(true);
-        inputView.setInput("", false, true);
+      });
+    }
+    if (pending.replyInfo != null) {
+      // Do not checkpoint the just-sent text again while dismissing its reply bar.
+      closeReply(false, false);
+    }
+    if (replyForumContext != null && ForumHistory.isForum(sentTopic) &&
+      replyForumContext.topicId == ((TdApi.MessageTopicForum) sentTopic).forumTopicId) {
+      closeReplyForum();
+    }
+    if (allowLinkPreview) {
+      obtainLinkPreviewOptions(true);
+    }
+    inputView.setInput("", false, true);
+  }
+
+  // TD.toFunctions preserves order within each batch. Results can end early on error or
+  // contain null album entries. The caption belongs to the last item, not the first success.
+  static final class AttachmentBatch<T> {
+    final List<T> ordered;
+    private final List<T> accepted = new ArrayList<>();
+    private int next;
+    private boolean captionSent;
+
+    AttachmentBatch (List<T> documents, List<T> music) {
+      ordered = new ArrayList<>(documents);
+      ordered.addAll(music);
+    }
+
+    void record (boolean sent) {
+      if (sent && next < ordered.size()) {
+        accepted.add(ordered.get(next));
+        captionSent = next == ordered.size() - 1;
       }
-      setIsSendingText(false);
-      /*if (success) {
-        inputView.setInput("", false);
-      }*/
+      next++;
+    }
+
+    boolean sentCaption () {
+      return captionSent;
+    }
+
+    ArrayList<T> remaining (List<T> current) {
+      ArrayList<T> left = new ArrayList<>(current);
+      left.removeAll(accepted);
+      return left;
     }
   }
 
-  private void executeSendMessageFunctions (List<TdApi.Function<?>> functions, List<TdApi.Message> sentMessages, final boolean isSchedule, RunnableBool onDone) {
-    // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
+  private void clearSentFiles (List<InlineResult<?>> sentFiles) {
+    if (attachedFiles != null && attachedFiles.isDisplayingItems()) {
+      ArrayList<InlineResult<?>> items = attachedFiles.getCurrentItems();
+      ArrayList<InlineResult<?>> left = new ArrayList<>(items);
+      left.removeAll(sentFiles);
+      if (left.size() != items.size()) {
+        setFilesToAttach(left, false);
+      }
+    }
+  }
+
+  private void restoreRefusedFiles (
+    PendingSend cleared,
+    List<InlineResult<?>> files,
+    @Nullable TdApi.FormattedText typedText
+  ) {
+    // Recheck on every retry, including focus after a popup and closure of the recorder.
+    if (!cleared.isOpen() || files.isEmpty() || inputView == null ||
+      !Td.equalsTo(cleared.sentTopic, getMessageTopicId(getCurrentReplyId()))) {
+      return;
+    }
+    if (!isFocused()) {
+      // Their list lies above every screen of the navigation, so they come back once the chat is
+      // on top again
+      addOneShotFocusListener(() -> restoreRefusedFiles(cleared, files, typedText));
+      return;
+    }
+    RecordAudioVideoController recorder = context().getRecordAudioVideoController();
+    if (recorder.isOpen()) {
+      // Nor over the recorder of voice and round video messages, which leaves the chat focused
+      recorder.runOnceClosed(() -> restoreRefusedFiles(cleared, files, typedText));
+      return;
+    }
+    ArrayList<InlineResult<?>> items = new ArrayList<>();
+    if (attachedFiles != null && attachedFiles.isDisplayingItems()) {
+      items.addAll(attachedFiles.getCurrentItems());
+    }
+    for (InlineResult<?> file : files) {
+      if (!items.contains(file)) {
+        items.add(file);
+      }
+    }
+    setFilesToAttach(items, false);
+    // Under popups open over the chat, e.g. options of its message, as when files are attached
+    // before them
+    ViewGroup rootView = context().getRootView();
+    for (int i = 0; i < rootView.getChildCount(); i++) {
+      View view = rootView.getChildAt(i);
+      if (view == attachedFiles) {
+        break;
+      }
+      if (view instanceof PopupLayout) {
+        context().removeFromRoot(attachedFiles);
+        rootView.addView(attachedFiles, i);
+        break;
+      }
+    }
+    if (cleared.matchesInput() && !needHideAttachedFiles() && !Td.isEmpty(typedText) &&
+      inputView.getText().length() == 0) {
+      inputView.setInput(TD.toCharSequence(typedText), true, false);
+    }
+  }
+
+  private void closeSentReply (@Nullable ReplyInfo replyTo) {
+    if (replyTo != null && replyTo.equals(getCurrentReplyId())) {
+      obtainReplyTo();
+    }
+  }
+
+  private void executeSendMessageFunctions (PendingSend pending, List<TdApi.Function<?>> functions,
+                                            List<TdApi.Message> sentMessages,
+                                            @Nullable AttachmentBatch<?> batch,
+                                            final boolean isSchedule, RunnableBool onDone) {
     if (functions.isEmpty()) {
       onDone.runWithBool(false);
       return;
     }
-    final Object sendEpoch = draftEpoch;
-    // endregion
     final int expectedCount = functions.size();
     final int[] sentFunctionsCount = new int[1];
+    final AtomicReference<Runnable> onAllSent = new AtomicReference<>();
 
     Client.ResultHandler handler = new Client.ResultHandler() {
       @Override
@@ -11644,6 +12074,9 @@ public class MessagesController extends ViewController<MessagesController.Argume
         switch (result.getConstructor()) {
           case TdApi.Message.CONSTRUCTOR: {
             TdApi.Message message = (TdApi.Message) result;
+            if (batch != null) {
+              batch.record(true);
+            }
             sentMessages.add(message);
             sentFunctionsCount[0] += 1;
             int sentCount = sentFunctionsCount[0];
@@ -11658,6 +12091,12 @@ public class MessagesController extends ViewController<MessagesController.Argume
           }
           case TdApi.Messages.CONSTRUCTOR: {
             TdApi.Messages messages = (TdApi.Messages) result;
+            if (batch != null) {
+              TdApi.SendMessageAlbum album = (TdApi.SendMessageAlbum) functions.get(sentFunctionsCount[0]);
+              for (int i = 0; i < album.inputMessageContents.length; i++) {
+                batch.record(i < messages.messages.length && messages.messages[i] != null);
+              }
+            }
             for (TdApi.Message message: messages.messages) {
               if (message == null) continue;
               sentMessages.add(message);
@@ -11678,7 +12117,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
           }
           case TdApi.Error.CONSTRUCTOR: {
             tdlib.ui().post(() -> {
-              if (isFocused()) {
+              if (pending.isCurrent() && isFocused()) {
                 showBottomHint(TD.toErrorString(result), true);
               } else {
                 UI.showError(result);
@@ -11692,35 +12131,28 @@ public class MessagesController extends ViewController<MessagesController.Argume
           }
         }
         if (done) {
+          Runnable onSent = onAllSent.getAndSet(null);
+          if (onSent != null) {
+            onSent.run();
+          }
           int sentMessagesCount = sentMessages.size();
           if (sentMessagesCount > 0) {
             for (int i = sentMessagesCount - 1; i >= 0; i--) {
               tdlib.listeners().unsubscribeFromUpdates(sentMessages.get(i));
             }
-            // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-            List<TGMessage> parsedMessages = draftEpoch == sendEpoch ? manager.parseMessages(
-              sentMessages
-            ) : null;
-            // endregion
+            List<TGMessage> parsedMessages = draftEpoch == pending.scope.epoch && !accountDataCleared ?
+              manager.parseMessages(sentMessages) : null;
             tdlib.ui().post(() -> {
-              // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-              if (draftEpoch != sendEpoch || isDestroyed()) {
-                if (parsedMessages != null) {
-                  for (TGMessage message : parsedMessages) {
-                    message.onDestroy();
-                  }
-                }
-                return;
-              }
-              if (parsedMessages != null && isSchedule == areScheduled) {
-              // endregion
+              boolean current = pending.isCurrent();
+              if (parsedMessages != null && current && isSchedule == areScheduled) {
                 manager.addSentMessages(parsedMessages);
-              // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
               } else if (parsedMessages != null) {
                 for (TGMessage message : parsedMessages) {
                   message.onDestroy();
                 }
-              // endregion
+              }
+              if (!current) {
+                return;
               }
               onDone.runWithBool(sentFunctionsCount[0] == expectedCount);
               if (!areScheduled && isSchedule && isFocused()) {
@@ -11728,12 +12160,19 @@ public class MessagesController extends ViewController<MessagesController.Argume
               }
             });
           } else {
-            tdlib.ui().post(() -> onDone.runWithBool(false));
+            tdlib.ui().post(() -> {
+              if (pending.isCurrent()) {
+                onDone.runWithBool(false);
+              }
+            });
           }
         }
       }
     };
-    tdlib.client().send(functions.get(0), handler);
+    tdlib.sendQueue().send(pending.chatId, onSent -> {
+      onAllSent.set(onSent);
+      tdlib.client().send(functions.get(0), handler);
+    });
   }
 
   public void sendContact (TdApi.User user, boolean allowReply, TdApi.MessageSendOptions initialSendOptions) {
@@ -11835,40 +12274,29 @@ public class MessagesController extends ViewController<MessagesController.Argume
   }
 
   public void sendMusic (View view, List<MediaBottomFilesController.MusicEntry> musicFiles, boolean needGroupMedia, boolean allowReply, @Nullable TdApi.FormattedText lastFileCaption, TdApi.MessageSendOptions initialSendOptions) {
-    List<TdApi.Function<?>> functions = getSendMusicFunctions(view, musicFiles, needGroupMedia, allowReply, lastFileCaption, initialSendOptions);
+    PendingSend pending = new PendingSend(allowReply ? getCurrentReplyId() : null);
+    List<TdApi.Function<?>> functions = getSendMusicFunctions(view, musicFiles, needGroupMedia,
+      pending, true, lastFileCaption, initialSendOptions);
     if (functions == null) {
       return;
     }
-    for (TdApi.Function<?> function : functions) {
-      tdlib.client().send(function, tdlib.messageHandler());
-    }
-  }
-
-  private List<TdApi.Function<?>> getSendMusicFunctions (View view, List<MediaBottomFilesController.MusicEntry> musicFiles, boolean needGroupMedia, boolean allowReply, @Nullable TdApi.FormattedText lastFileCaption, TdApi.MessageSendOptions initialSendOptions) {
-    // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-    return getSendMusicFunctions(
-      view,
-      musicFiles,
-      needGroupMedia,
-      allowReply,
-      lastFileCaption,
-      initialSendOptions,
-      null,
-      false
-    );
+    closeSentReply(pending.replyInfo);
+    tdlib.sendQueue().send(pending.chatId, () -> {
+      for (TdApi.Function<?> function : functions) {
+        tdlib.client().send(function, tdlib.messageHandler());
+      }
+    });
   }
 
   private List<TdApi.Function<?>> getSendMusicFunctions (
     View view,
     List<MediaBottomFilesController.MusicEntry> musicFiles,
     boolean needGroupMedia,
-    boolean allowReply,
+    PendingSend pending,
+    boolean firstBatch,
     @Nullable TdApi.FormattedText lastFileCaption,
-    TdApi.MessageSendOptions initialSendOptions,
-    @Nullable ReplyInfo suppliedReply,
-    boolean keepReply
+    TdApi.MessageSendOptions initialSendOptions
   ) {
-    // endregion
     if (!showSlowModeRestriction(view, initialSendOptions) && !showRestriction(view, RightId.SEND_AUDIO)) {
       TdApi.InputMessageContent[] content = new TdApi.InputMessageContent[musicFiles.size()];
       for (int i = 0; i < content.length; i++) {
@@ -11876,17 +12304,15 @@ public class MessagesController extends ViewController<MessagesController.Argume
         MediaBottomFilesController.MusicEntry musicFile = musicFiles.get(i);
         content[i] = tdlib.filegen().createThumbnail(new TdApi.InputMessageAudio(new TdApi.InputAudio(TD.createInputFile(musicFile.getPath(), musicFile.getMimeType()), null, (int) (musicFile.getDuration() / 1000l), musicFile.getTitle(), musicFile.getArtist()), caption), isSecretChat());
       }
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      ReplyInfo replyInfo = keepReply ? suppliedReply : allowReply ? obtainReplyTo() : null;
-      // endregion
-      TdApi.InputMessageReplyTo replyTo = replyInfo != null ? replyInfo.toInputMessageReply() : null;
-      TdApi.MessageTopic topicId = getMessageTopicId(replyInfo);
       TdApi.MessageSendOptions finalSendOptions = Td.newSendOptions(
         initialSendOptions,
-        getInputSuggestedPostInfo(replyInfo),
+        getInputSuggestedPostInfo(pending.replyInfo),
         obtainSilentMode()
       );
-      return TD.toFunctions(chat.id, topicId, replyTo, finalSendOptions, content, needGroupMedia);
+      // Music follows documents in a mixed send. Only the first batch carries the reply;
+      // both batches must use its destination, even when the visible topic is All.
+      return TD.toFunctions(pending.chatId, pending.sentTopic, firstBatch ? pending.replyTo : null,
+        finalSendOptions, content, needGroupMedia);
     }
     return null;
   }
@@ -11985,7 +12411,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
       return;
     }
     switch (requestCode) {
-      case Intents.ACTIVITY_RESULT_RESOLUTION: {
+      case Intents.ACTIVITY_RESULT_RESOLUTION_BOT: {
         getCurrentLocation(currentShareLocationDestroyKeyboard, googleClient);
         break;
       }
@@ -12018,6 +12444,9 @@ public class MessagesController extends ViewController<MessagesController.Argume
                 new MediaSpoilerSendDelegate() {
                   @Override
                   public boolean sendSelectedItems (View view, ArrayList<ImageFile> images, TdApi.MessageSendOptions options, boolean disableMarkdown, boolean asFiles, boolean showCaptionAboveMedia, boolean hasSpoiler) {
+                    if (showSendAsFileRestriction(view, galleryFile, asFiles)) {
+                      return false;
+                    }
                     sendPhotosAndVideosCompressed(new ImageGalleryFile[] {galleryFile}, false, options, disableMarkdown, asFiles, showCaptionAboveMedia, hasSpoiler);
                     return true;
                   }
@@ -12035,7 +12464,10 @@ public class MessagesController extends ViewController<MessagesController.Argume
       case Intents.ACTIVITY_RESULT_GALLERY_FILE: {
         final Uri path = data != null ? data.getData() : null;
         if (path == null) break;
-        String imagePath = U.tryResolveFilePath(path);
+        String imagePath = U.resolveSharedFilePath(path);
+        if (imagePath == null) {
+          break;
+        }
 
         if (inPreviewMode) {
           if (previewMode == PREVIEW_MODE_WALLPAPER) {
@@ -12061,16 +12493,12 @@ public class MessagesController extends ViewController<MessagesController.Argume
         if (showSlowModeRestriction(mediaButton, null) || showRestriction(mediaButton, RightId.SEND_AUDIO)) {
           return;
         }
-        final String audioPath = U.tryResolveFilePath(path);
+        final String audioPath = U.resolveSharedFilePath(path);
         if (audioPath != null) {
-          final long chatId = chat.id;
-          final boolean disableNotification = obtainSilentMode();
-          ReplyInfo replyInfo = obtainReplyTo();
-          TdApi.InputMessageReplyTo replyTo = replyInfo != null ? replyInfo.toInputMessageReply() : null;
-          TdApi.MessageTopic topicId = getMessageTopicId(replyInfo);
+          PendingSend pending = new PendingSend(getCurrentReplyId());
           TdApi.MessageSendOptions sendOptions = Td.newSendOptions(
-            getInputSuggestedPostInfo(replyInfo),
-            disableNotification
+            getInputSuggestedPostInfo(pending.replyInfo),
+            obtainSilentMode()
           );
           Background.instance().post(() -> {
             AudioFile file;
@@ -12080,7 +12508,8 @@ public class MessagesController extends ViewController<MessagesController.Argume
 
             TdApi.InputMessageAudio inputMessageAudio = new TdApi.InputMessageAudio(new TdApi.InputAudio(TD.createInputFile(audioPath), null, file.getDuration(), file.getTitle(), file.getPerformer()), null);
 
-            tdlib.sendMessage(chatId, topicId, replyTo, sendOptions, inputMessageAudio);
+            pending.sendAfterRead(() -> tdlib.sendMessage(pending.chatId, pending.sentTopic,
+              pending.replyTo, sendOptions, inputMessageAudio));
           });
         }
         break;
@@ -12089,99 +12518,166 @@ public class MessagesController extends ViewController<MessagesController.Argume
   }
 
   public void sendFiles (View view, final List<String> paths, boolean needGroupMedia, boolean allowReply, TdApi.MessageSendOptions initialSendOptions) {
-    sendFiles(view, paths, needGroupMedia, allowReply, null, initialSendOptions);
+    sendFiles(view, paths, null, needGroupMedia, allowReply, initialSendOptions);
   }
 
-  public void sendFiles (View view, final List<String> paths, boolean needGroupMedia, boolean allowReply, @Nullable TdApi.FormattedText lastFileCaption, TdApi.MessageSendOptions initialSendOptions) {
-    sendFiles(view, paths, needGroupMedia, allowReply, lastFileCaption, initialSendOptions, functions -> {
-      if (functions == null) {
-        return;
-      }
-      for (TdApi.Function<?> function : functions) {
-        tdlib.client().send(function, tdlib.messageHandler());
-      }
-    });
-  }
-
-  private void sendFiles (View view, final List<String> paths, boolean needGroupMedia, boolean allowReply, @Nullable TdApi.FormattedText lastFileCaption, TdApi.MessageSendOptions initialSendOptions, RunnableData<List<TdApi.Function<?>>> onReadyToSend) {
-    // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
+  public void sendFiles (
+    View view,
+    final List<String> paths,
+    @Nullable List<MediaBottomFilesController.MusicEntry> musicFiles,
+    boolean needGroupMedia,
+    boolean allowReply,
+    TdApi.MessageSendOptions initialSendOptions
+  ) {
+    final PendingSend pending = new PendingSend(allowReply ? getCurrentReplyId() : null);
+    final boolean hasMusic = musicFiles != null && !musicFiles.isEmpty();
+    final List<TdApi.Function<?>> musicFunctions = !hasMusic ? null :
+      getSendMusicFunctions(view, musicFiles, needGroupMedia, pending, paths.isEmpty(), null, initialSendOptions);
+    if ((hasMusic && musicFunctions == null) || showSlowModeRestriction(view, initialSendOptions)) {
+      return;
+    }
     sendFiles(
-      view,
-      paths,
-      needGroupMedia,
-      allowReply,
-      lastFileCaption,
-      initialSendOptions,
-      onReadyToSend,
-      null,
-      false
+      view, new ArrayList<>(paths), null, needGroupMedia, pending, null, initialSendOptions, musicFunctions,
+      functions -> {
+        if (functions == null || functions.isEmpty() || !pending.isOpen()) {
+          return;
+        }
+        if (pending.matchesInput()) {
+          closeSentReply(pending.replyInfo);
+        }
+        tdlib.sendQueue().send(pending.chatId, () -> {
+          for (TdApi.Function<?> function : functions) {
+            tdlib.client().send(function, tdlib.messageHandler());
+          }
+        });
+      }
     );
   }
 
   private void sendFiles (
     View view,
     final List<String> paths,
+    @Nullable List<String> fileNames,
     boolean needGroupMedia,
-    boolean allowReply,
+    PendingSend pending,
     @Nullable TdApi.FormattedText lastFileCaption,
     TdApi.MessageSendOptions initialSendOptions,
-    RunnableData<List<TdApi.Function<?>>> onReadyToSend,
-    @Nullable ReplyInfo suppliedReply,
-    boolean keepReply
+    @Nullable List<TdApi.Function<?>> musicFunctions,
+    RunnableData<List<TdApi.Function<?>>> onReadyToSend
   ) {
-    // endregion
     if (showSlowModeRestriction(view, initialSendOptions)) {
       onReadyToSend.runWithData(null);
       return;
     }
 
-    final long chatId = chat.id;
+    final long chatId = pending.chatId;
     final boolean isSecretChat = isSecretChat();
-    // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-    ReplyInfo replyInfo = keepReply ? suppliedReply : allowReply ? obtainReplyTo() : null;
-    // endregion
-    TdApi.InputMessageReplyTo replyTo = replyInfo != null ? replyInfo.toInputMessageReply() : null;
-    TdApi.MessageTopic topicId = getMessageTopicId(replyInfo);
     final TdApi.MessageSendOptions finalSendOptions = Td.newSendOptions(
       initialSendOptions,
-      getInputSuggestedPostInfo(replyInfo),
+      getInputSuggestedPostInfo(pending.replyInfo),
       obtainSilentMode()
     );
     boolean allowAudio = tdlib.getRestrictionStatus(chat, RightId.SEND_AUDIO) == null;
     boolean allowDocs = tdlib.getRestrictionStatus(chat, RightId.SEND_DOCS) == null;
     boolean allowVideos = tdlib.getRestrictionStatus(chat, RightId.SEND_VIDEOS) == null;
     boolean allowGifs = tdlib.getRestrictionStatus(chat, RightId.SEND_OTHER_MESSAGES) == null;
-    Media.instance().post(() -> {
-      boolean restrictionFailed = false;
+    boolean isSingleMessageOnly = isSingleMessageOnly(initialSendOptions);
+    boolean needsReading = filesBeingRead > 0 || TD.needsReading(paths, fileNames);
+    Runnable prepare = () -> {
       List<TdApi.InputMessageContent> content = new ArrayList<>();
       for (int a = 0; a < paths.size(); a++) {
         final String path = paths.get(a);
         final boolean isLast = a == paths.size() - 1;
         final TdApi.FormattedText caption = isLast ? lastFileCaption : null;
         final boolean showCaptionAboveMedia = false; // FIXME: showCaptionAboveMedia
+        final String fileName = fileNames != null ? fileNames.get(a) : null;
         TD.FileInfo info = new TD.FileInfo();
-        TdApi.InputFile inputFile = TD.createInputFile(path, null, info);
-        TdApi.InputMessageContent inputMessageContent = TD.toInputMessageContent(path, inputFile, info, caption, showCaptionAboveMedia, allowAudio, allowGifs, allowVideos, allowDocs, false);
+        TdApi.InputFile inputFile = needsReading ?
+          TD.createInputFile(path, null, info) :
+          TD.createDocumentFile(path, fileName, info);
+        TdApi.InputMessageContent inputMessageContent = TD.toInputMessageContent(
+          path,
+          inputFile,
+          info,
+          caption,
+          allowAudio,
+          allowGifs,
+          allowVideos,
+          allowDocs,
+          showCaptionAboveMedia,
+          false
+        );
         if (inputMessageContent == null) {
-          restrictionFailed = true;
-          break;
+          // Only reading tells some files apart, e.g. a video without a length goes as a document
+          boolean isVideo = info.mimeType != null && info.mimeType.startsWith("video/");
+          @RightId int rightId = isVideo && !allowVideos ? RightId.SEND_VIDEOS : RightId.SEND_DOCS;
+          UI.post(() -> {
+            if (pending.isOpen() && isFocused()) {
+              showRestriction(sendButton, rightId);
+            }
+            onReadyToSend.runWithData(null);
+          });
+          return;
         }
         content.add(inputMessageContent);
-      }
-      if (restrictionFailed) {
-        runOnUiThreadOptional(() -> {
-          showRestriction(view, RightId.SEND_DOCS);
-          onReadyToSend.runWithData(null);
-        });
-        return;
       }
       for (int i = 0; i < content.size(); i++) {
         TdApi.InputMessageContent inputMessageContent = content.get(i);
         content.set(i, tdlib.filegen().createThumbnail(inputMessageContent, isSecretChat));
       }
 
-      List<TdApi.Function<?>> functions = TD.toFunctions(chatId, topicId, replyTo, finalSendOptions, content.toArray(new TdApi.InputMessageContent[0]), needGroupMedia);
-      UI.post(() -> onReadyToSend.runWithData(functions));
+      TdApi.InputMessageContent[] contents = content.toArray(new TdApi.InputMessageContent[0]);
+      List<TdApi.Function<?>> functions = new ArrayList<>(
+        TD.toFunctions(chatId, pending.sentTopic, pending.replyTo, finalSendOptions, contents, needGroupMedia)
+      );
+      if (musicFunctions != null) {
+        functions.addAll(musicFunctions);
+      }
+      UI.post(() -> {
+        if (!pending.isOpen() || showForumTopicRestriction(view, pending.sentTopic)) {
+          onReadyToSend.runWithData(null);
+        } else if (isSingleMessageOnly && functions.size() > 1) {
+          if (isFocused()) {
+            showRestriction(sendButton, Lang.getString(R.string.SlowModeSingleMessage));
+          }
+          onReadyToSend.runWithData(null);
+        } else {
+          onReadyToSend.runWithData(functions);
+        }
+      });
+    };
+    Runnable createFunctions = () -> {
+      try {
+        prepare.run();
+      } catch (RuntimeException e) {
+        // A provider can revoke access between selection and the worker's read.
+        Log.w("Unable to prepare attachments", e);
+        UI.post(() -> onReadyToSend.runWithData(null));
+      }
+    };
+    if (needsReading) {
+      readFiles(createFunctions);
+    } else {
+      createFunctions.run();
+    }
+  }
+
+  // Sends of files read on the thread of media start going to TDLib by UI.post after their reads,
+  // in the order they were queued, though a send of several messages from the input sends each
+  // after the result of the one before, so a later send may come between them; sends of
+  // sendFiles, e.g. of files and music of the input or of files of the attach menu, queue behind
+  // them too, other sends don't, e.g. text, stickers, voice or music sent alone from the attach
+  // menu
+  private int filesBeingRead;
+
+  private void readFiles (Runnable read) {
+    filesBeingRead++;
+    Media.instance().post(() -> {
+      try {
+        read.run();
+      } finally {
+        UI.post(() -> filesBeingRead--);
+      }
     });
   }
 
@@ -12193,17 +12689,14 @@ public class MessagesController extends ViewController<MessagesController.Argume
       return;
     }
     if (path != null) {
-      final long chatId = chat.id;
-      ReplyInfo replyInfo = allowReply ? obtainReplyTo() : null;
-      TdApi.InputMessageReplyTo replyTo = replyInfo != null ? replyInfo.toInputMessageReply() : null;
-      TdApi.MessageTopic topicId = getMessageTopicId(replyInfo);
+      PendingSend pending = new PendingSend(allowReply ? getCurrentReplyId() : null);
       TdApi.MessageSendOptions sendOptions = Td.newSendOptions(
-        getInputSuggestedPostInfo(replyInfo),
+        getInputSuggestedPostInfo(pending.replyInfo),
         obtainSilentMode()
       );
       final boolean isSecret = isSecretChat();
 
-      Media.instance().post(() -> {
+      readFiles(() -> {
         BitmapFactory.Options opts = ImageReader.getImageSize(path);
         int orientation = U.getExifOrientation(path);
         int inSampleSize = ImageReader.calculateInSampleSize(opts, 1280, 1280);
@@ -12219,7 +12712,8 @@ public class MessagesController extends ViewController<MessagesController.Argume
         }
         TdApi.InputFileGenerated inputFile = PhotoGenerationInfo.newFile(path, U.getRotationForExifOrientation(orientation));
         TdApi.InputMessagePhoto photo = tdlib.filegen().createThumbnail(new TdApi.InputMessagePhoto(new TdApi.InputPhoto(inputFile, null, null, null, width, height), null, false, selfDestructType, false), isSecret);
-        tdlib.sendMessage(chatId, topicId, replyTo, sendOptions, photo);
+        pending.sendAfterRead(() -> tdlib.sendMessage(pending.chatId, pending.sentTopic,
+          pending.replyTo, sendOptions, photo));
       });
     }
   }
@@ -12236,22 +12730,20 @@ public class MessagesController extends ViewController<MessagesController.Argume
 
     // TODO check RightId.SEND_PHOTOS / RightId.SEND_VIDEOS
 
-    final long chatId = chat.id;
-    ReplyInfo replyInfo = obtainReplyTo();
-    TdApi.InputMessageReplyTo replyTo = replyInfo != null ? replyInfo.toInputMessageReply() : null;
-    TdApi.MessageTopic topicId = getMessageTopicId(replyInfo);
+    final PendingSend pending = new PendingSend(getCurrentReplyId());
     TdApi.MessageSendOptions finalSendOptions = Td.newSendOptions(
       modifiedSendOptions,
-      getInputSuggestedPostInfo(replyInfo),
+      getInputSuggestedPostInfo(pending.replyInfo),
       obtainSilentMode()
     );
 
     final boolean isSecretChat = isSecretChat();
+    final ImageGalleryFile[] selection = files.clone();
 
-    Media.instance().post(() -> {
-      final TdApi.InputMessageContent[] inputContent = new TdApi.InputMessageContent[files.length];
+    readFiles(() -> {
+      final TdApi.InputMessageContent[] inputContent = new TdApi.InputMessageContent[selection.length];
       int i = 0;
-      for (ImageGalleryFile file : files) {
+      for (ImageGalleryFile file : selection) {
         if (file.getSelfDestructType() != null && asFiles)
           throw new IllegalArgumentException();
         TdApi.InputMessageContent content;
@@ -12289,7 +12781,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
           TdApi.FormattedText caption = file.getCaption(true, !disableMarkdown);
           if (asFiles && !forceVideo) {
             content = tdlib.filegen().createThumbnail(TD.toInputMessageContent(file.getFilePath(), inputVideo, fileInfo, caption, showCaptionAboveMedia, hasSpoiler), isSecretChat);
-          } else if (sendAsAnimation && file.getSelfDestructType() == null && (files.length == 1 || !needGroupMedia)) {
+          } else if (sendAsAnimation && file.getSelfDestructType() == null && (selection.length == 1 || !needGroupMedia)) {
             content = tdlib.filegen().createThumbnail(new TdApi.InputMessageAnimation(new TdApi.InputAnimation(inputVideo, null, null, file.getVideoDuration(true), width, height), caption, showCaptionAboveMedia, hasSpoiler), isSecretChat);
           } else {
             content = tdlib.filegen().createThumbnail(new TdApi.InputMessageVideo(new TdApi.InputVideo(inputVideo, null, null, 0, null, file.getVideoDuration(true), width, height, U.canStreamVideo(inputVideo)), caption, showCaptionAboveMedia, file.getSelfDestructType(), hasSpoiler), isSecretChat);
@@ -12319,10 +12811,15 @@ public class MessagesController extends ViewController<MessagesController.Argume
         inputContent[i] = content;
         i++;
       }
-      List<TdApi.Function<?>> functions = TD.toFunctions(chatId, topicId, replyTo, finalSendOptions, inputContent, needGroupMedia);
-      for (TdApi.Function<?> function : functions) {
-        tdlib.client().send(function, tdlib.messageHandler());
-      }
+      List<TdApi.Function<?>> functions = TD.toFunctions(pending.chatId, pending.sentTopic,
+        pending.replyTo, finalSendOptions, inputContent, needGroupMedia);
+      pending.sendAfterRead(() -> {
+        tdlib.sendQueue().send(pending.chatId, () -> {
+          for (TdApi.Function<?> function : functions) {
+            tdlib.client().send(function, tdlib.messageHandler());
+          }
+        });
+      });
     });
 
     return true;
@@ -12440,7 +12937,8 @@ public class MessagesController extends ViewController<MessagesController.Argume
 
   public void setChatAction (@TdApi.ChatAction.Constructors int action, boolean set, boolean force) {
     // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-    if (chat == null || set && !canSendToForumTopic()) {
+    if (chat == null || set && (accountDataCleared || isDestroyed() ||
+      inputView != null && inputView.isInputDestroyed() || !canSendToForumTopic())) {
     // endregion
       return;
     }
@@ -12456,19 +12954,9 @@ public class MessagesController extends ViewController<MessagesController.Argume
     if (isEditingMessage()) {
       topicId = editContext.getExistingMessage().topicId;
     } else {
-      // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      topicId = getMessageTopicId(getCurrentReplyId());
-      if (topicId == null && replyForumContext != null) {
-        topicId = new TdApi.MessageTopicForum(replyForumContext.topicId);
-      }
-      if (topicId == null && reply != null && reply.message.message.chatId == chat.id) {
-      // endregion
-        topicId = reply.message.message.topicId != null ?
-          reply.message.message.topicId :
-          tdlib.hasMessageThreads(reply.message.message.chatId) ?
-          new TdApi.MessageTopicThread(reply.message.message.id) :
-          null;
-      }
+      TdApi.MessageTopic replyTopic = reply != null && reply.message.message.chatId == chat.id ?
+        reply.message.message.topicId : null;
+      topicId = SendScope.typingTopic(getMessageTopicId(), replyTopic, getMessageTopicId(null));
     }
     if (set) {
       // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
@@ -12604,7 +13092,15 @@ public class MessagesController extends ViewController<MessagesController.Argume
 
   // Updates (new)
 
+  @Override
+  public void onPreparingChanged (long chatId, boolean isPreparing) {
+    if (chat != null && chat.id == chatId) {
+      updateInputHint();
+    }
+  }
+
   public void subscribeToUpdates (long chatId) {
+    tdlib.sendQueue().addPreparingListener(chatId, this);
     tdlib.listeners().subscribeToChatUpdates(chatId, this);
     tdlib.singleUnreadReactionsManager().subscribeToUnreadSingleReactionUpdates(chatId, this);
     if (chatId != getHeaderChatId()) {
@@ -12639,6 +13135,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
   }
 
   public void unsubscribeFromUpdates (long chatId) {
+    tdlib.sendQueue().removePreparingListener(chatId, this);
     tdlib.listeners().unsubscribeFromChatUpdates(chatId, this);
     tdlib.singleUnreadReactionsManager().unsubscribeFromUnreadSingleReactionUpdates(chatId, this);
     if (chatId != getHeaderChatId()) {
@@ -12834,9 +13331,10 @@ public class MessagesController extends ViewController<MessagesController.Argume
 
   @Override
   public void onChatDraftMessageChanged (final long chatId, final @Nullable TdApi.DraftMessage draftMessage) {
+    final Object epoch = draftEpoch;
     runOnUiThreadOptional(() -> {
       // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-      if (getChatId() == chatId && inputView != null && !inputView.textChangedSinceChatOpened() &&
+      if (epoch == draftEpoch && getChatId() == chatId && inputView != null && !inputView.textChangedSinceChatOpened() &&
         !isSecretChat() && messageThread == null && getMessageTopicId() == null &&
         replyForumContext == null && !isForumTabsAll()) {
       // endregion
@@ -12847,12 +13345,10 @@ public class MessagesController extends ViewController<MessagesController.Argume
   }
 
   private void updateDraftMessage (long chatId, @Nullable TdApi.DraftMessage draftMessage) {
-    if (isEditingMessage()) {
+    final SendScope scope = captureSendScope();
+    if (getChatId() != chatId || !canRestoreDraft(scope)) {
       return;
     }
-    // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-    final Object context = draftEpoch;
-    // endregion
     TdApi.InputMessageReplyTo replyTo = draftMessage != null ? draftMessage.replyTo : null;
     if (replyTo == null || replyTo.getConstructor() == TdApi.InputMessageReplyToStory.CONSTRUCTOR) {
       closeReply(false, true);
@@ -12889,7 +13385,7 @@ public class MessagesController extends ViewController<MessagesController.Argume
       tdlib.send(new TdApi.GetMessage(replyChatId, replyMessageId), (remoteMessage, error) -> tdlib.send(new TdApi.GetMessageProperties(replyChatId, replyMessageId), (properties, error1) -> {
         runOnUiThreadOptional(() -> {
           // region @MadeByLLM("gpt-6-astra", id = "forum-topics", ref = "PR #1095")
-          if (draftEpoch != context || isDestroyed() || inputView.textChangedSinceChatOpened() ||
+          if (!canRestoreDraft(scope) || inputView.textChangedSinceChatOpened() ||
             !Td.equalsTo(getDraftMessage(), draftMessage)) {
             return;
           }
@@ -13013,11 +13509,15 @@ public class MessagesController extends ViewController<MessagesController.Argume
       if (ChatId.toBasicGroupId(getChatId()) == basicGroup.id) {
         if (migratedToSupergroup) {
           long newChatId = ChatId.fromSupergroupId(basicGroup.upgradedToSupergroupId);
-          tdlib.chat(newChatId, ignored -> tdlib.uiExecute(() -> {
-            if (manager != null) {
-              manager.destroy(this);
+          tdlib.chat(newChatId, newChat -> tdlib.uiExecute(() -> {
+            if (newChat != null) {
+              if (manager != null) {
+                manager.destroy(this);
+              }
+              setArguments(new Arguments(tdlib, openedFromChatList, newChat, null, null, null));
+            } else if (ChatId.toBasicGroupId(getChatId()) == basicGroup.id) {
+              updateBottomBar(true);
             }
-            setArguments(new Arguments(tdlib, openedFromChatList, tdlib.chatStrict(newChatId), null, null, null));
           }));
         } else {
           updateBottomBar(true);
@@ -14820,7 +15320,8 @@ public class MessagesController extends ViewController<MessagesController.Argume
         public void onFactorChanged (int id, float factor, float fraction, FactorAnimator callee) {
           super.onFactorChanged(id, factor, fraction, callee);
           updateReplyView();
-          if (factor == 0f) {
+          // Attached files stay on the screen once a search or an edit stops hiding them
+          if (factor == 0f && !isDisplayingItems()) {
             if (getParent() != null) {
               context.removeFromRoot(this);
             }

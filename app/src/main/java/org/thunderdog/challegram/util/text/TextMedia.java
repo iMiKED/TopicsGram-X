@@ -120,6 +120,7 @@ public class TextMedia implements Destroyable, TdlibEmojiManager.Watcher {
     } else if ("image/gif".equals(icon.document.mimeType)) {
       gifFile = new GifFile(tdlib, icon.document.document, GifFile.TYPE_GIF);
       gifFile.setScaleType(GifFile.FIT_CENTER);
+      gifFile.setKeepsTransparency(true);
     } else if (TdConstants.ANIMATED_STICKER_MIME_TYPE.equals(icon.document.mimeType)) {
       gifFile = new GifFile(tdlib, icon.document.document, GifFile.TYPE_TG_LOTTIE);
       gifFile.setScaleType(GifFile.FIT_CENTER);
@@ -322,7 +323,7 @@ public class TextMedia implements Destroyable, TdlibEmojiManager.Watcher {
     if (isImage()) {
       ImageReceiver image = receiver.getImageReceiver(displayMediaKey);
       image.setBounds(left, top, right, bottom);
-      image.setPaintAlpha(image.getPaintAlpha() * alpha);
+      image.setPaintAlpha(alpha);
       content = image;
     } else if (isAnimated()) {
       GifReceiver gif = receiver.getGifReceiver(displayMediaKey);

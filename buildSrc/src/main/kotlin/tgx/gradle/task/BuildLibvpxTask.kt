@@ -31,9 +31,10 @@ abstract class BuildLibvpxTask : BuildNativeLibraryTask() {
     val sysroot = requireDir(prebuilt.resolve(
       "sysroot"
     ))
-    val androidApiLevel = (Sdk.VARIANTS.values.firstOrNull() {
+    val sdkVariant = Sdk.VARIANTS.values.firstOrNull() {
       it.flavor == flavor
-    } ?: fatal("Unknown flavor: $flavor")).minSdk
+    } ?: fatal("Unknown flavor: $flavor")
+    val androidApiLevel = sdkVariant.minSdk
 
     val extraParams = mutableListOf<String>()
     val cFlags = mutableListOf(
@@ -45,7 +46,9 @@ abstract class BuildLibvpxTask : BuildNativeLibraryTask() {
       "-fvisibility=hidden",
       "-fvisibility-inlines-hidden",
       "-fno-strict-aliasing",
-      "-fomit-frame-pointer"
+      "-fomit-frame-pointer",
+      "-fstack-protector-strong",
+      "-D_FORTIFY_SOURCE=2"
     )
     val ldFlags = mutableListOf(
       "-L${requireDir(
@@ -57,6 +60,9 @@ abstract class BuildLibvpxTask : BuildNativeLibraryTask() {
       "arm64-v8a" -> {
         ndkAbi = "aarch64-linux-android"
         cFlags += "-march=armv8-a"
+        if (sdkVariant.usesBranchProtection) {
+          cFlags += "-mbranch-protection=standard"
+        }
         extraParams += "--enable-neon"
       }
       "armeabi-v7a" -> {
@@ -104,6 +110,25 @@ abstract class BuildLibvpxTask : BuildNativeLibraryTask() {
       "bin/clang++"
     )).toPosixPath()} --target=${ndkAbi}${androidApiLevel}"
     val cppFlags = cFlags.joinToString(" ")
+    val nasm = if (abi == "x86" || abi == "x86_64") {
+      File(resolveBinary("nasm", msys2Dir)).toPosixPath()
+    } else {
+      null
+    }
+    // configure checks nasm by readelf, which the NDK has as llvm-readelf: a script, as a copy
+    // wouldn't find the NDK's libc++ by its rpath
+    val readelfDir = if (nasm != null) {
+      createEmptyDir(fs, temporaryDir.resolve("readelf")).also { dir ->
+        val llvmReadelf = requireFile(prebuilt.resolveNdkBinary("bin/llvm-readelf"))
+        val readelf = dir.resolve("readelf")
+        writeToFile(readelf) { sh ->
+          sh.append("#!/bin/sh\nexec \"${llvmReadelf.toPosixPath()}\" \"\$@\"\n")
+        }
+        readelf.setExecutable(true)
+      }
+    } else {
+      null
+    }
     val env = mapOf(
       "CFLAGS" to cppFlags,
       "CPPFLAGS" to cppFlags,
@@ -111,6 +136,7 @@ abstract class BuildLibvpxTask : BuildNativeLibraryTask() {
       "LDFLAGS" to ldFlags.joinToString(" "),
 
       PATH to arrayOf(
+        readelfDir?.absolutePath,
         requireDir(
           prebuilt.resolve("bin")
         ).absolutePath,
@@ -123,16 +149,13 @@ abstract class BuildLibvpxTask : BuildNativeLibraryTask() {
       ).toPosixPath(),
 
       "CC" to cc,
-      "AS" to "$cc -c", // libvpx/build/make/configure.sh:1179
+      "AS" to (nasm ?: "$cc -c"), // libvpx/build/make/configure.sh:1179
       "LD" to cc,
 
       "CXX" to cxx,
       "CPP" to cxx,
 
       "ASFLAGS" to "-D__ANDROID__",
-      "YASM" to requireFile(
-        prebuilt.resolveNdkBinary("bin/yasm")
-      ).toPosixPath(),
 
       "STRIP" to requireFile(
         prebuilt.resolveNdkBinary("bin/llvm-strip")
@@ -192,7 +215,6 @@ abstract class BuildLibvpxTask : BuildNativeLibraryTask() {
           "--prefix=${output.toPosixPath()}",
           "--target=${libvpxTarget}",
           *extraParams.toTypedArray(),
-          "--as=auto",
           "--disable-docs",
           "--enable-pic",
           "--enable-static",
@@ -207,7 +229,8 @@ abstract class BuildLibvpxTask : BuildNativeLibraryTask() {
           "--disable-tools",
           "--disable-debug",
           "--disable-unit-tests",
-          "--disable-libyuv"
+          "--disable-libyuv",
+          "--size-limit=8192x8192"
         )
       )
     )

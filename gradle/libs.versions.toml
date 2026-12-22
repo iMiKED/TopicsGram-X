@@ -1,27 +1,25 @@
 [versions]
 jlatexmath = "0.2.0"
-android-gradle-plugin = "9.5.1"
+android-gradle-plugin = "9.5.3"
 
-kotlin = "2.4.21"
-ksp = "2.3.13"
+kotlin = "2.5.0"
+ksp = "2.3.16"
 desugaring = "2.1.5"
 
-jgit = "7.8.1.202611041320-r"
+jgit = "8.0.0.202612020050-r"
 
 kotlinx-coroutines = "1.11.0"
-kotlinx-serialization = "1.12.0"
+kotlinx-serialization = "1.13.0"
 
 androidx-multidex = "2.0.1"
 androidx-annotation = "1.11.0"
-androidx-biometric = "1.1.0"
-androidx-webkit = "1.14.0" # 1.15+ requires minSdk 23; Mini Apps retain the API 21 flavor.
 androidx-collection = "1.7.0"
 androidx-interpolator = "1.0.0"
 
-google-zxing = "3.5.4"
+google-zxing = "3.6.0"
 google-play-app-update = "2.1.0"
 
-google-services-plugin = "4.5.0"
+google-services-plugin = "4.6.0"
 
 huawei-agcp = "1.9.6.300"
 huawei-hms = "6.13.0.301"
@@ -36,18 +34,18 @@ subsampling-scale-image-view = "3.10.0"
 #noinspection NewerVersionAvailable
 mp4parser-isoparser = "1.0.6" # Do not upgrade.
 
-annotations-checkerframework = "4.4.0"
-annotations-errorprone = "2.52.0"
+annotations-checkerframework = "4.5.0"
+annotations-errorprone = "2.54.0"
 annotations-j2objc = "3.1"
 annotations-jsr305 = "3.0.2"
-annotations-kotlin = "2.4.21"
+annotations-kotlin = "2.5.0"
 
 androidx-baselineprofile = "1.5.0"
 androidx-profileinstaller = "1.4.1"
 androidx-benchmark = "1.5.0"
 androidx-test = "1.7.0"
 androidx-junit = "1.3.0"
-androidx-uiautomator = "2.4.0"
+androidx-uiautomator = "2.4.1"
 junit = "4.13.2"
 google-truth = "1.4.5"
 
@@ -55,8 +53,9 @@ google-truth = "1.4.5"
 
 okhttp-latest = "5.5.1"
 
-androidx-core-latest = "1.19.1"
-androidx-activity-latest = "1.13.0"
+androidx-core-latest = "1.20.0"
+androidx-activity-latest = "1.13.1"
+androidx-biometric-latest = "1.4.0"
 androidx-work-latest = "2.12.0"
 androidx-room-latest = "2.8.5"
 androidx-gridlayout-latest = "1.1.0"
@@ -64,20 +63,22 @@ androidx-recyclerview-latest = "1.4.0"
 androidx-constraintlayout-latest = "2.2.2"
 androidx-viewpager-latest = "1.1.0"
 androidx-browser-latest = "1.10.0"
+androidx-webkit-latest = "1.18.0"
 androidx-exifinterface-latest = "1.4.2"
-androidx-camera-latest = "1.6.2"
-androidx-media-latest = "1.11.1"
+androidx-camera-latest = "1.7.0"
+androidx-media-latest = "1.11.2"
 androidx-tracing-latest = "2.0.5"
 androidx-palette-latest = "1.1.0"
+androidx-credentials-latest = "1.6.0"
 
-firebase-messaging-latest = "26.0.1"
+firebase-messaging-latest = "26.0.3"
 
 google-recaptcha-latest = "18.9.4"
 
-google-play-billing-latest = "9.1.0"
-google-play-integrity-latest = "1.6.0"
+google-play-billing-latest = "9.2.1"
+google-play-integrity-latest = "1.7.0"
 google-play-services-base-latest = "18.11.1"
-google-play-services-basement-latest = "18.12.0"
+google-play-services-basement-latest = "18.12.1"
 google-play-services-maps-latest = "20.1.0"
 google-play-services-location-latest = "21.4.0"
 google-play-services-safetynet-latest = "18.1.0"
@@ -87,11 +88,15 @@ google-mlkit-language-id-latest = "17.0.6"
 
 # marshmallow
 
+androidx-core-marshmallow = "1.19.1" # 1.20.0+ requires minSdk 24
 androidx-work-marshmallow = "2.11.2" # 2.12.0+ requires minSdk 24
+androidx-camera-marshmallow = "1.6.2" # 1.7.0+ requires minSdk 24
+androidx-webkit-marshmallow = "1.15.0" # 1.16.0+ requires minSdk 24
 
 firebase-messaging-marshmallow = "25.1.3"
 
 google-recaptcha-marshmallow = "18.8.0"
+google-play-integrity-marshmallow = "1.6.0" # 1.7.0+ requires minSdk 24
 
 google-play-services-base-marshmallow = "18.10.1"
 google-play-services-basement-marshmallow = "18.11.0"
@@ -103,6 +108,7 @@ androidx-core-lollipop = "1.17.0"
 androidx-activity-lollipop = "1.11.0" # 1.12.2+ requires minSdk 23
 androidx-work-lollipop = "2.10.5" # 2.11.0+ requires minSdk 23
 androidx-browser-lollipop = "1.9.0"
+androidx-webkit-lollipop = "1.14.0" # 1.15.0+ requires minSdk 23
 androidx-media-lollipop = "1.8.0" # 1.9.0+ requires minSdk 23
 androidx-tracing-lollipop = "1.3.0" # 2.0.0+ requires minSdk 24
 
@@ -123,6 +129,7 @@ okhttp-legacy = "4.12.1" # 5.x+ requires minSdk 21
 
 androidx-core-legacy = "1.12.0" # 1.13.0+ requires minSdk 19
 androidx-activity-legacy = "1.8.2" # 1.9.0+ requires minSdk 19
+androidx-biometric-legacy = "1.1.0" # 1.4.0+ requires minSdk 24
 androidx-work-legacy = "2.9.1"
 androidx-gridlayout-legacy = "1.0.0" # 1.1.0+ requires minSdk 21
 androidx-recyclerview-legacy = "1.3.2" # 1.4.0+ requires minSdk 21
@@ -165,8 +172,6 @@ kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serializa
 vkryl-annotation = { module = "me.vkryl:annotation" } # included build, so without version
 
 androidx-annotation = { module = "androidx.annotation:annotation", version.ref = "androidx-annotation" }
-androidx-biometric = { module = "androidx.biometric:biometric", version.ref = "androidx-biometric" }
-androidx-webkit = { module = "androidx.webkit:webkit", version.ref = "androidx-webkit" }
 androidx-interpolator = { module = "androidx.interpolator:interpolator", version.ref = "androidx-interpolator" }
 androidx-collection = { module = "androidx.collection:collection", version.ref = "androidx-collection" }
 
@@ -175,11 +180,15 @@ androidx-palette-latest = { module = "androidx.palette:palette", version.ref = "
 
 androidx-core-ktx-legacy = { module = "androidx.core:core-ktx", version.ref = "androidx-core-legacy" }
 androidx-core-ktx-lollipop = { module = "androidx.core:core-ktx", version.ref = "androidx-core-lollipop" }
+androidx-core-ktx-marshmallow = { module = "androidx.core:core-ktx", version.ref = "androidx-core-marshmallow" }
 androidx-core-ktx-latest = { module = "androidx.core:core-ktx", version.ref = "androidx-core-latest" }
 
 androidx-activity-legacy = { module = "androidx.activity:activity", version.ref = "androidx-activity-legacy" }
 androidx-activity-lollipop = { module = "androidx.activity:activity", version.ref = "androidx-activity-lollipop" }
 androidx-activity-latest = { module = "androidx.activity:activity", version.ref = "androidx-activity-latest" }
+
+androidx-biometric-legacy = { module = "androidx.biometric:biometric", version.ref = "androidx-biometric-legacy" }
+androidx-biometric-latest = { module = "androidx.biometric:biometric", version.ref = "androidx-biometric-latest" }
 
 androidx-work-runtime-legacy = { module = "androidx.work:work-runtime", version.ref = "androidx-work-legacy" }
 androidx-work-runtime-lollipop = { module = "androidx.work:work-runtime", version.ref = "androidx-work-lollipop" }
@@ -191,6 +200,12 @@ androidx-room-latest = { module = "androidx.room:room-common", version.ref = "an
 androidx-browser-legacy = { module = "androidx.browser:browser", version.ref = "androidx-browser-legacy" }
 androidx-browser-lollipop = { module = "androidx.browser:browser", version.ref = "androidx-browser-lollipop" }
 androidx-browser-latest = { module = "androidx.browser:browser", version.ref = "androidx-browser-latest" }
+androidx-webkit-lollipop = { module = "androidx.webkit:webkit", version.ref = "androidx-webkit-lollipop" }
+androidx-webkit-marshmallow = { module = "androidx.webkit:webkit", version.ref = "androidx-webkit-marshmallow" }
+androidx-webkit-latest = { module = "androidx.webkit:webkit", version.ref = "androidx-webkit-latest" }
+
+androidx-credentials-latest = { module = "androidx.credentials:credentials", version.ref = "androidx-credentials-latest" }
+androidx-credentials-play-services-auth-latest = { module = "androidx.credentials:credentials-play-services-auth", version.ref = "androidx-credentials-latest" }
 
 androidx-gridlayout-legacy = { module = "androidx.gridlayout:gridlayout", version.ref = "androidx-gridlayout-legacy" }
 androidx-gridlayout-latest = { module = "androidx.gridlayout:gridlayout", version.ref = "androidx-gridlayout-latest" }
@@ -208,15 +223,19 @@ androidx-exifinterface-legacy = { module = "androidx.exifinterface:exifinterface
 androidx-exifinterface-latest = { module = "androidx.exifinterface:exifinterface", version.ref = "androidx-exifinterface-latest" }
 
 androidx-camera-camera2-legacy = { module = "androidx.camera:camera-camera2", version.ref = "androidx-camera-legacy" }
+androidx-camera-camera2-marshmallow = { module = "androidx.camera:camera-camera2", version.ref = "androidx-camera-marshmallow" }
 androidx-camera-camera2-latest = { module = "androidx.camera:camera-camera2", version.ref = "androidx-camera-latest" }
 
 androidx-camera-video-legacy = { module = "androidx.camera:camera-video", version.ref = "androidx-camera-legacy" }
+androidx-camera-video-marshmallow = { module = "androidx.camera:camera-video", version.ref = "androidx-camera-marshmallow" }
 androidx-camera-video-latest = { module = "androidx.camera:camera-video", version.ref = "androidx-camera-latest" }
 
 androidx-camera-lifecycle-legacy = { module = "androidx.camera:camera-lifecycle", version.ref = "androidx-camera-legacy" }
+androidx-camera-lifecycle-marshmallow = { module = "androidx.camera:camera-lifecycle", version.ref = "androidx-camera-marshmallow" }
 androidx-camera-lifecycle-latest = { module = "androidx.camera:camera-lifecycle", version.ref = "androidx-camera-latest" }
 
 androidx-camera-view-legacy = { module = "androidx.camera:camera-view", version.ref = "androidx-camera-legacy" }
+androidx-camera-view-marshmallow = { module = "androidx.camera:camera-view", version.ref = "androidx-camera-marshmallow" }
 androidx-camera-view-latest = { module = "androidx.camera:camera-view", version.ref = "androidx-camera-latest" }
 
 androidx-media-common-legacy = { module = "androidx.media3:media3-common", version.ref = "androidx-media-legacy" }
@@ -258,6 +277,7 @@ google-play-billing-lollipop = { module = "com.android.billingclient:billing-ktx
 
 google-play-integrity-legacy = { module = "com.google.android.play:integrity", version.ref = "google-play-integrity-legacy" }
 google-play-integrity-lollipop = { module = "com.google.android.play:integrity", version.ref = "google-play-integrity-lollipop" }
+google-play-integrity-marshmallow = { module = "com.google.android.play:integrity", version.ref = "google-play-integrity-marshmallow" }
 google-play-integrity-latest = { module = "com.google.android.play:integrity", version.ref = "google-play-integrity-latest" }
 
 google-play-services-base-legacy = { module = "com.google.android.gms:play-services-base", version.ref = "google-play-services-base-legacy" }

@@ -588,6 +588,26 @@ class ForumTopicStoreTest {
     assertNotNull(store.cachedTopic(key))
   }
 
+  @Test fun missingTopicIsNotReportedAsFoundAndExplicitRetryCanResolveIt() {
+    val found = mutableListOf<Int>()
+    val errors = mutableListOf<Int>()
+    val subscription = store.observeTopic(key) { value, error ->
+      value?.let { found.add(it.info.forumTopicId) }
+      error?.let { errors.add(it.code) }
+    }
+    backend.advance()
+    backend.next<TdApi.GetForumTopic>().reply(TdApi.Error(404, "Not Found"))
+    backend.publish()
+    assertTrue(found.isEmpty())
+    assertEquals(listOf(404), errors)
+    assertNull(store.cachedTopic(key))
+    store.retryTopic(key)
+    backend.next<TdApi.GetForumTopic>().reply(topic())
+    backend.publish()
+    assertEquals(listOf(17), found)
+    subscription.close()
+  }
+
   @Test fun closingTopicObserverCancelsQueuedDelivery() {
     var calls = 0
     val subscription = store.observeTopic(key) { _, _ -> calls++ }

@@ -655,6 +655,11 @@ public class MessagesLoader implements Client.ResultHandler {
     }
   }
 
+  public void destroy () {
+    reuse();
+    recycleMessageViewer();
+  }
+
   public void loadPreviewMessages () {
     reuse();
 
@@ -751,7 +756,7 @@ public class MessagesLoader implements Client.ResultHandler {
     long userId = data.getLong(0);
     TdApi.User user = TD.newFakeUser(userId, parsePreviewString(data.getString(1), lang), dataArrayLength > 2 ? parsePreviewString(data.getString(2), lang) : null);
     String remoteId = dataArrayLength > 3 ? data.getString(3) : null;
-    if (!StringUtils.isEmpty(remoteId) && !Strings.isValidLink(remoteId)) {
+    if (!StringUtils.isEmpty(remoteId) && !TD.isUrlRemoteId(remoteId)) {
       TdApi.File remoteFile = tdlib.getRemoteFile(remoteId, new TdApi.FileTypeProfilePhoto(), 0);
       if (remoteFile != null) {
         user.profilePhoto = new TdApi.ProfilePhoto(0, remoteFile, remoteFile, null, false, true);
@@ -1009,7 +1014,7 @@ public class MessagesLoader implements Client.ResultHandler {
         fileId = item.getString(3);
         setId = item.length() > 4 ? item.getLong(4) : 0;
 
-        if (Strings.isValidLink(thumbFileId) || Strings.isValidLink(fileId))
+        if (TD.isUrlRemoteId(thumbFileId) || TD.isUrlRemoteId(fileId))
           throw new JSONException("Can't use HTTP links in stickers");
         TdApi.File thumbFile = tdlib.getRemoteFile(thumbFileId, new TdApi.FileTypeThumbnail(), 0);
         TdApi.File file = tdlib.getRemoteFile(fileId, new TdApi.FileTypeSticker(), 0);
@@ -1549,6 +1554,8 @@ public class MessagesLoader implements Client.ResultHandler {
 
     boolean unreadFound = !needFindUnread;
     TGMessage unreadBadged = null;
+    final boolean isInitial = loadingMode == MODE_INITIAL || loadingMode == MODE_REPEAT_INITIAL;
+    final Settings.MessageState[] keptStates = isInitial ? manager.findKeptStates() : null;
 
     for (int j = maxIndex; j >= minIndex; j--) {
       if (needMeasureSpeed) {
@@ -1624,6 +1631,12 @@ public class MessagesLoader implements Client.ResultHandler {
       }
 
       cur.mergeWith(top, j == minIndex);
+      // States kept with the chat, e.g. an expanded quote, come before the first layout
+      final Settings.MessageState keptState =
+        isInitial ? manager.findKeptState(cur, keptStates) : null;
+      if (keptState != null && keptState.blocks != null) {
+        cur.restoreSwitchedBlocks(keptState.blocks);
+      }
       cur.prepareLayout();
 
       items.add(0, cur);

@@ -16,27 +16,36 @@ package tgx.gradle
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 
-private fun googleServicesClient(json: JsonObject, applicationId: String): JsonObject? =
-  json["client"]!!.jsonArray.map { it.jsonObject }
-    .firstOrNull {
-      val info = it["client_info"]!!.jsonObject["android_client_info"]!!.jsonObject
-      info["package_name"]!!.jsonPrimitive.content == applicationId
-    }
+internal fun readGoogleServicesJson(file: File): JsonObject =
+  try {
+    Json.parseToJsonElement(file.readText()).jsonObject
+  } catch (_: IllegalArgumentException) {
+    // The parser's exception can include part of the configuration, including keys.
+    fatal("Invalid Google Services JSON in ${file.name}")
+  }
+
+internal fun googleServicesClient(json: JsonObject, applicationId: String): JsonObject? {
+  if (applicationId.isBlank()) return null
+  return json["client"]?.jsonArray?.firstOrNull {
+    val info = it.jsonObject["client_info"]?.jsonObject?.get("android_client_info")?.jsonObject
+    info?.get("package_name")?.jsonPrimitive?.contentOrNull == applicationId
+  }?.jsonObject
+}
 
 fun hasGoogleServicesClient(file: File, applicationId: String): Boolean =
-  file.exists() &&
-    googleServicesClient(Json.parseToJsonElement(file.readText()).jsonObject, applicationId) != null
+  file.isFile && googleServicesClient(readGoogleServicesJson(file), applicationId) != null
 
 fun googleServicesValues(file: File, applicationId: String): Map<String, String> {
-  val json = Json.parseToJsonElement(file.readText()).jsonObject
-  val project = json["project_info"]!!.jsonObject
+  val json = readGoogleServicesJson(file)
   val client = googleServicesClient(json, applicationId)
     ?: fatal("${file.path} has no client of $applicationId")
+  val project = json["project_info"]!!.jsonObject
   val clientInfo = client["client_info"]!!.jsonObject
   val apiKey = client["api_key"]!!.jsonArray.first().jsonObject["current_key"]!!
     .jsonPrimitive.content

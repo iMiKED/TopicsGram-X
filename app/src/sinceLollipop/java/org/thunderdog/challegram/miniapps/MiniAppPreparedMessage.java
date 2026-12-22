@@ -345,7 +345,9 @@ final class MiniAppPreparedMessage {
       int requestGeneration = ++generation; loading = true;
       TdApi.ForumTopics offset = more ? topicPage : null;
       if (!more) topics.clear();
-      send(new TdApi.GetForumTopics(topicChat.id, query, offset == null ? 0 : offset.nextOffsetDate, offset == null ? 0 : offset.nextOffsetMessageId, offset == null ? 0 : offset.nextOffsetForumTopicId, 100), result -> {
+      send(new TdApi.GetForumTopics(topicChat.id, query, 0, false, false,
+        offset == null ? 0 : offset.nextOffsetDate, offset == null ? 0 : offset.nextOffsetMessageId,
+        offset == null ? 0 : offset.nextOffsetForumTopicId, 100), result -> {
         if (requestGeneration != generation) return;
         loading = false;
         if (!(result instanceof TdApi.ForumTopics)) { error(result); return; }
