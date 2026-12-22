@@ -41,6 +41,46 @@ class TaskFunctionsTest {
   }
 
   @Test
+  fun windowsFfmpegCopyUsesTheVersionFileReadByFfbuild() {
+    val prepared = temporary.newFolder("prepared")
+    val version = writeWindowsFfmpegVersion(prepared, "c00b14900\r\n")
+    assertEquals("c00b14900", version)
+    assertEquals("c00b14900\n", prepared.resolve("FF_VERSION").readText())
+    assertFalse(prepared.resolve("VERSION").exists())
+    for (invalid in listOf("\r\n", "first\nsecond")) {
+      assertThrows(IllegalArgumentException::class.java) { writeWindowsFfmpegVersion(prepared, invalid) }
+    }
+  }
+
+  @Test
+  fun windowsFfmpegChecksBothGeneratedAndInstalledVersionHeaders() {
+    val build = temporary.newFolder("build")
+    val output = temporary.newFolder("output")
+    val generated = build.resolve("libavutil/ffversion.h")
+    val installed = output.resolve("include/libavutil/ffversion.h")
+    check(generated.parentFile.mkdirs())
+    check(installed.parentFile.mkdirs())
+    val version = "c00b14900"
+    val expected = "#define FFMPEG_VERSION \"$version\"\n"
+    generated.writeText("#define AVUTIL_FFVERSION_H\n$expected")
+    assertThrows(GradleException::class.java) { validateWindowsFfmpegVersion(build, output, version) }
+    installed.writeText(expected.replace("\n", "\r\n"))
+    validateWindowsFfmpegVersion(build, output, version)
+
+    val parentVersion = "#define FFMPEG_VERSION \"archive/forum-topics-product-gcbf443ecc\"\n"
+    for (header in listOf(generated, installed)) {
+      for (invalid in listOf(parentVersion, expected + parentVersion, "#define AVUTIL_FFVERSION_H\n")) {
+        header.writeText(invalid)
+        val error = assertThrows(GradleException::class.java) {
+          validateWindowsFfmpegVersion(build, output, version)
+        }
+        assertTrue(error.message!!.contains(header.absolutePath))
+      }
+      header.writeText(expected)
+    }
+  }
+
+  @Test
   fun fileComparisonHandlesEmptyEqualAndDifferentContent() {
     val a = temporary.newFile("a")
     val b = temporary.newFile("b")

@@ -63,7 +63,7 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
     val input = prepareInput(source)
     val libvpx = requireDir(libvpxDir.get().asFile)
 
-    if (isWindowsHost()) {
+    val windowsVersion = if (isWindowsHost()) {
       // Resolve against the original submodule, not the parent of the generated copy.
       val versionOutput = ByteArrayOutputStream()
       exec.exec {
@@ -73,9 +73,9 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
           source.toPosixPath())
         standardOutput = versionOutput
       }
-      val version = versionOutput.toString(Charsets.UTF_8).trim()
-      require(version.isNotEmpty()) { "FFmpeg version could not be determined" }
-      writeToFile(input.resolve("VERSION")) { it.append(version).append('\n') }
+      writeWindowsFfmpegVersion(input, versionOutput.toString(Charsets.UTF_8))
+    } else {
+      null
     }
 
     val flavor = this.sdkFlavor.get()
@@ -417,5 +417,28 @@ abstract class BuildFfmpegTask : BuildNativeLibraryTask() {
       logFile,
       commands
     )
+    if (windowsVersion != null) {
+      validateWindowsFfmpegVersion(build, output, windowsVersion)
+    }
+  }
+}
+
+internal fun writeWindowsFfmpegVersion(prepared: File, versionOutput: String): String {
+  val version = versionOutput.trim()
+  require(version.isNotEmpty() && '\n' !in version && '\r' !in version) {
+    "Expected one FFmpeg version from the source checkout"
+  }
+  // ffbuild/version.sh reads FF_VERSION, not VERSION, in the copy without .git.
+  writeToFile(prepared.resolve("FF_VERSION")) { it.append(version).append('\n') }
+  return version
+}
+
+internal fun validateWindowsFfmpegVersion(build: File, output: File, version: String) {
+  val expected = "#define FFMPEG_VERSION \"$version\""
+  for (header in listOf(build.resolve("libavutil/ffversion.h"), output.resolve("include/libavutil/ffversion.h"))) {
+    val actual = requireFile(header).readLines().singleOrNull { it.startsWith("#define FFMPEG_VERSION ") }
+    if (actual != expected) {
+      fatal("Expected $expected in ${header.absolutePath}, got ${actual ?: "missing or duplicate definition"}")
+    }
   }
 }
