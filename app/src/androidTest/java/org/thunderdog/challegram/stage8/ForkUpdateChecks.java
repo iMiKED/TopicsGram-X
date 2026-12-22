@@ -23,6 +23,8 @@ import static org.thunderdog.challegram.stage8.SyntheticEnvironment.*;
 
 final class ForkUpdateChecks {
   static void register (List<Stage8SyntheticInstrumentation.Case> cases) {
+    cases.add(new Stage8SyntheticInstrumentation.Case("picker_empty_and_clip_data",
+      env -> org.thunderdog.challegram.component.attach.PickerResultChecks.verify()));
     cases.add(new Stage8SyntheticInstrumentation.Case("article_attachment_policy", ForkUpdateChecks::attachments));
     cases.add(new Stage8SyntheticInstrumentation.Case("venue_empty_option", ForkUpdateChecks::venue));
   }

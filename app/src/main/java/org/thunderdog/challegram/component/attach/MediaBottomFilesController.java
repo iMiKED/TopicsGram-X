@@ -163,23 +163,10 @@ public class MediaBottomFilesController extends MediaBottomBaseController<Void> 
     }
     context.putActivityResultHandler(Intents.ACTIVITY_RESULT_FILES, (requestCode, resultCode, data) -> {
       if (resultCode == Activity.RESULT_OK) {
-        // Use a LinkedHashSet to maintain any ordering that may be
-        // present in the ClipData
-        LinkedHashSet<Uri> uris = new LinkedHashSet<>();
-        Uri dataUri = data.getData();
-        if (dataUri != null) {
-          uris.add(dataUri);
-        }
-        ClipData clipData = data.getClipData();
-        if (clipData != null) {
-          for (int i = 0; i < clipData.getItemCount(); i++) {
-            Uri uri = clipData.getItemAt(i).getUri();
-            if (uri != null) {
-              uris.add(uri);
-            }
-          }
-        }
-        if (!uris.isEmpty()) {
+        Set<Uri> uris = pickedUris(data);
+        if (uris.isEmpty()) {
+          UI.showToast(R.string.ShareContentUnsupported, Toast.LENGTH_SHORT);
+        } else {
           callback.runWithData(uris);
         }
       }
@@ -193,6 +180,27 @@ public class MediaBottomFilesController extends MediaBottomBaseController<Void> 
   }
 
   private SettingsAdapter adapter;
+
+  static Set<Uri> pickedUris (@Nullable Intent data) {
+    // Some pickers return RESULT_OK with no Intent, or put all results in ClipData.
+    Set<Uri> uris = new LinkedHashSet<>();
+    if (data != null) {
+      Uri single = data.getData();
+      if (single != null) {
+        uris.add(single);
+      }
+      ClipData clip = data.getClipData();
+      if (clip != null) {
+        for (int i = 0; i < clip.getItemCount(); i++) {
+          Uri uri = clip.getItemAt(i).getUri();
+          if (uri != null) {
+            uris.add(uri);
+          }
+        }
+      }
+    }
+    return uris;
+  }
 
   private static final String KEY_GALLERY = "gallery";
   private static final String KEY_BUCKET = "bucket";
