@@ -9,7 +9,7 @@ import java.util.Set;
 import static org.junit.Assert.*;
 
 public class ScrollStateKeyTest {
-  private static final String[] FIELDS = {"_message", "_chat", "_aliases", "_stack", "_offset", "_read", "_top"};
+  private static final String[] FIELDS = {"_message", "_chat", "_aliases", "_stack", "_offset", "_read", "_top", "_states", "_stack_states"};
   private static final TdApi.MessageTopic[] TOPICS = {
     null, new TdApi.MessageTopicThread(17), new TdApi.MessageTopicForum(17),
     new TdApi.MessageTopicDirectMessages(17), new TdApi.MessageTopicSavedMessages(17),
@@ -35,7 +35,7 @@ public class ScrollStateKeyTest {
         }
       }
     }
-    assertEquals(294, keys.size());
+    assertEquals(378, keys.size());
   }
 
   @Test

@@ -27,7 +27,7 @@ final class ScrollStateKey {
   static final String PREFIX = "scroll_chat";
   private static final Pattern FIELD =
     Pattern.compile(
-      "^(_(?:message|chat|aliases|stack|offset|read|top))(?:_(?:thread|forum|direct|saved)-?\\d+)?$"
+      "^(_(?:message|chat|aliases|stack|offset|read|top|states|stack_states))(?:_(?:thread|forum|direct|saved)-?\\d+)?$"
     );
 
   private ScrollStateKey () {
