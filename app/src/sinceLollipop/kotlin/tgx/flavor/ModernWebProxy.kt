@@ -59,8 +59,12 @@ fun setWebProxyProfile(webView: WebView, name: String): Boolean {
 }
 
 fun hideWebProxyMarkers(settings: WebSettings) {
-  if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+  // WebKit 1.14 restricts the feature constant to the library. The public setter
+  // checks support itself and throws if the installed WebView lacks this feature.
+  try {
     WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+  } catch (_: UnsupportedOperationException) {
+    // User-agent metadata is an independent capability.
   }
   if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
     val metadata = WebSettingsCompat.getUserAgentMetadata(settings)
