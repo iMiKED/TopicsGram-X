@@ -77,6 +77,7 @@ public class ProgressComponent implements Runnable, Destroyable, BaseActivity.Si
 
   private final BaseActivity context;
   private boolean uiResumed = true;
+  private boolean destroyed;
 
   private long timerStartMs = -1, timerEndMs = -1;
 
@@ -98,8 +99,12 @@ public class ProgressComponent implements Runnable, Destroyable, BaseActivity.Si
 
   @Override
   public void performDestroy () {
+    destroyed = true;
     context.removeSimpleStateListener(this);
-    setUiResumed(false);
+    if (scheduled) {
+      UI.getProgressHandler().removeCallbacks(this);
+      scheduled = false;
+    }
   }
 
   public void setViewProvider (@Nullable ViewProvider viewProvider) {
@@ -192,7 +197,7 @@ public class ProgressComponent implements Runnable, Destroyable, BaseActivity.Si
   }
 
   private boolean isActive () {
-    return viewProvider.hasAnyTargetToInvalidate() && (Color.alpha(color) > 0 || !colorForced) && uiResumed;
+    return !destroyed && viewProvider.hasAnyTargetToInvalidate() && (Color.alpha(color) > 0 || !colorForced) && uiResumed;
   }
 
   private boolean useStupidInvalidate;
@@ -212,7 +217,7 @@ public class ProgressComponent implements Runnable, Destroyable, BaseActivity.Si
   private boolean scheduled;
 
   private void scheduleInvalidateIfNeeded (boolean byMyself, boolean prevIsActive) {
-    if (viewProvider.hasAnyTargetToInvalidate()) {
+    if (!destroyed && viewProvider.hasAnyTargetToInvalidate()) {
       if (isActive() && !prevIsActive) {
         startTime = SystemClock.uptimeMillis();
       }
@@ -234,6 +239,9 @@ public class ProgressComponent implements Runnable, Destroyable, BaseActivity.Si
   }
 
   private void invalidate () {
+    if (destroyed) {
+      return;
+    }
     if (useStupidInvalidate) {
       viewProvider.invalidate();
     } else {

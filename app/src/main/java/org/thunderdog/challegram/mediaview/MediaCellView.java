@@ -2060,6 +2060,11 @@ public class MediaCellView extends ViewGroup implements
         0,
         enableCropping,
         (error, item, needsConnection) -> {
+          ViewParent parent = getParent();
+          if (destroyed || disappearing || item == null || media != item ||
+              (parent instanceof MediaView && ((MediaView) parent).getBaseCell() != this)) {
+            return;
+          }
           if (callback == null || !callback.onDisplayError(error, item, needsConnection)) {
             String text = VideoPlayerView.getErrorText(getContext(), error, item, needsConnection);
             UI.showToast(text, needsConnection ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT);

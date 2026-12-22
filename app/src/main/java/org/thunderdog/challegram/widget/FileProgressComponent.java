@@ -89,17 +89,22 @@ public class FileProgressComponent implements TdlibFilesManager.FileListener, Fa
   private static final Handler handler = new Handler(Looper.getMainLooper()) {
     @Override
     public void handleMessage (Message msg) {
+      FileProgressComponent component = (FileProgressComponent) msg.obj;
+      // An in-flight file callback can enqueue a message after performDestroy().
+      if (component.isDestroyed) {
+        return;
+      }
       switch (msg.what) {
         case INVALIDATE_CONTENT_RECEIVER: {
-          ((FileProgressComponent) msg.obj).invalidateContent();
+          component.invalidateContent();
           break;
         }
         case CHANGE_CURRENT_STATE: {
-          ((FileProgressComponent) msg.obj).setCurrentState(msg.arg1, true);
+          component.setCurrentState(msg.arg1, true);
           break;
         }
         case SET_PROGRESS: {
-          ((FileProgressComponent) msg.obj).setProgress(Float.intBitsToFloat(msg.arg1), Float.intBitsToFloat(msg.arg2));
+          component.setProgress(Float.intBitsToFloat(msg.arg1), Float.intBitsToFloat(msg.arg2));
           break;
         }
       }
@@ -131,7 +136,8 @@ public class FileProgressComponent implements TdlibFilesManager.FileListener, Fa
   private @Nullable String mimeType;
   private boolean invalidateContentReceiver;
   private boolean useGenerationProgress;
-  private boolean isDownloaded, isDestroyed;
+  private boolean isDownloaded;
+  private volatile boolean isDestroyed;
   private int flags;
 
   private int backgroundColor;
@@ -1615,14 +1621,21 @@ public class FileProgressComponent implements TdlibFilesManager.FileListener, Fa
 
   @Override
   public void performDestroy () {
+    if (isDestroyed) {
+      return;
+    }
     isDestroyed = true;
+    handler.removeCallbacksAndMessages(this);
+    setViewProvider(null);
+    if (progress != null) {
+      progress.performDestroy();
+    }
     if (file != null) {
       tdlib.files().unsubscribe(file.id, this);
     }
     if (playPauseFile != null) {
       TdlibManager.instance().player().removeTrackListener(tdlib, playPauseFile, this);
     }
-    /*setCurrentView(null);*/
   }
 
   private static final boolean NEED_GENERATION_PROGRESS = false;
@@ -1645,6 +1658,9 @@ public class FileProgressComponent implements TdlibFilesManager.FileListener, Fa
 
   @Override
   public void onFileLoadProgress (TdApi.File file) {
+    if (isDestroyed) {
+      return;
+    }
     boolean triggerGenerationFinish = !isDownloaded && file.local.isDownloadingCompleted;
     Td.copyTo(file, this.file);
     final float progress = TD.getFileProgress(file);
@@ -1660,6 +1676,9 @@ public class FileProgressComponent implements TdlibFilesManager.FileListener, Fa
 
   @Override
   public void onFileLoadStateChanged (Tdlib tdlib, int fileId, @TdlibFilesManager.FileDownloadState int state, @Nullable TdApi.File downloadedFile) {
+    if (isDestroyed) {
+      return;
+    }
     boolean isUI = Looper.getMainLooper() == Looper.myLooper();
     if (state == TdlibFilesManager.STATE_DOWNLOADED_OR_UPLOADED) {
       if (downloadedFile != null) {
@@ -1693,6 +1712,9 @@ public class FileProgressComponent implements TdlibFilesManager.FileListener, Fa
 
   @Override
   public void onFileGenerationFinished (@NonNull TdApi.File file) {
+    if (isDestroyed) {
+      return;
+    }
     if (this.file != null) {
       Td.copyTo(file, this.file);
       if (invalidateContentReceiver) {

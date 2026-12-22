@@ -1173,6 +1173,10 @@ public class VideoPlayerView implements Player.Listener, CallManager.CurrentCall
 
   public void detach () {
     if (!isDetached) {
+      if (failure != null) {
+        // Cancel automatic delivery, but keep the error for showFailureAgain() after resume.
+        failure.isAwaited = false;
+      }
       detachedItem = currentItem;
       hasDetachedOriginalFailed = hasOriginalFailed;
       savedPosition = lastPosition;
@@ -1333,16 +1337,25 @@ public class VideoPlayerView implements Player.Listener, CallManager.CurrentCall
   }
 
   private void showFailure (Failure failure) {
+    if (isDetached || destroyed) {
+      return;
+    }
     if (VideoDecoders.areVideoDecodersQueried()) {
-      errorHandler.onError(failure.error, failure.item, failure.needsConnection);
+      deliverFailure(failure);
     } else if (!failure.isAwaited) {
       failure.isAwaited = true;
       VideoDecoders.whenVideoDecodersQueried(() -> UI.post(() -> {
-        failure.isAwaited = false;
-        if (this.failure == failure) {
-          errorHandler.onError(failure.error, failure.item, failure.needsConnection);
+        if (failure.isAwaited) {
+          deliverFailure(failure);
         }
       }));
+    }
+  }
+
+  private void deliverFailure (Failure failure) {
+    failure.isAwaited = false;
+    if (this.failure == failure && !isDetached && !destroyed) {
+      errorHandler.onError(failure.error, failure.item, failure.needsConnection);
     }
   }
 
