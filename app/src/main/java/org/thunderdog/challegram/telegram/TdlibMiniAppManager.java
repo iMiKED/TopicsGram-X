@@ -484,10 +484,15 @@ public final class TdlibMiniAppManager implements CleanupStartupDelegate {
   @Override
   public void onPerformUserCleanup () {
     final long userId = ownerUserId != 0 ? ownerUserId : tdlib.myUserId();
+    final boolean testServer = tdlib.account().isDebug();
     tdlib.ui().post(() -> {
       if (consent != null) { consent.edit().clear().apply(); consent = null; }
-      reset();
-      MiniAppPlatform.clearAccount(org.thunderdog.challegram.unsorted.AppContext.get(), userId, tdlib.account().isDebug());
+      // Closing a live session can itself call the missing WebView provider.
+      try {
+        MiniAppPlatform.clearAccount(org.thunderdog.challegram.unsorted.AppContext.get(), userId, testServer);
+      } finally {
+        reset();
+      }
       menuBots = new TdApi.AttachmentMenuBot[0];
       for (Runnable listener : new ArrayList<>(menuListeners)) listener.run();
       ownerUserId = 0;

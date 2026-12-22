@@ -19,6 +19,8 @@ import androidx.webkit.WebViewFeature;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Loaded only by API 21+ variants. Feature support belongs to the installed WebView provider. */
 public final class MiniAppPlatform {
@@ -61,7 +63,7 @@ public final class MiniAppPlatform {
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return false;
     SharedPreferences state = profileState(webView.getContext());
     pruneProfiles(state);
-    WebViewCompat.setProfile(webView, (testServer ? "test-" : "") + profileName(accountUserId, botUserId) + "-" + state.getLong("epoch_" + testServer + "_" + accountUserId, 0));
+    WebViewCompat.setProfile(webView, (testServer ? "test-" : "") + profileName(accountUserId, botUserId) + "-" + state.getLong(epochKey(accountUserId, testServer), 0));
     return true;
   }
 
@@ -69,18 +71,69 @@ public final class MiniAppPlatform {
     return context.getApplicationContext().getSharedPreferences("miniapp_profiles", Context.MODE_PRIVATE);
   }
 
-  private static void pruneProfiles (SharedPreferences state) {
-    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return;
-    Set<String> pending = new HashSet<>(state.getStringSet("retired", Collections.emptySet()));
-    for (String name : new HashSet<>(pending)) {
-      try { ProfileStore.getInstance().deleteProfile(name); pending.remove(name); }
-      catch (IllegalStateException inUse) { /* Chromium can retain a profile until process exit. */ }
+  private static String epochKey (long accountUserId, boolean testServer) {
+    return "epoch_" + testServer + "_" + accountUserId;
+  }
+
+  private static final Pattern PROFILE = Pattern.compile("(test-)?tg-miniapp-([1-9][0-9]*)-([1-9][0-9]*)-(0|[1-9][0-9]*)");
+
+  private static boolean isRetired (SharedPreferences state, String name) {
+    Matcher match = PROFILE.matcher(name);
+    if (!match.matches()) return false;
+    try {
+      long owner = Long.parseLong(match.group(2));
+      Long.parseLong(match.group(3)); // Reject names outside the bot ID range.
+      long generation = Long.parseLong(match.group(4));
+      return generation < state.getLong(epochKey(owner, match.group(1) != null), 0);
+    } catch (NumberFormatException invalid) {
+      return false;
     }
-    state.edit().putStringSet("retired", pending).apply();
+  }
+
+  private static void clearProfileData (Profile profile) {
+    if (profile == null) return;
+    profile.getCookieManager().removeAllCookies(null);
+    profile.getWebStorage().deleteAllData();
+    profile.getGeolocationPermissions().clearAll();
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
+      WebStorageCompat.deleteBrowsingData(profile.getWebStorage(), () -> { });
+    }
+  }
+
+  private static void pruneProfiles (SharedPreferences state) {
+    Set<String> cleared = state.getStringSet("retired", Collections.emptySet());
+    if (cleared.isEmpty() && !state.getBoolean("retire_scan", false)) return;
+    try {
+      if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return;
+      ProfileStore store = ProfileStore.getInstance();
+      Set<String> pending = new HashSet<>();
+      boolean rescan = false;
+      for (String name : store.getAllProfileNames()) {
+        if (!isRetired(state, name)) continue;
+        // Do not load an already cleared profile again: Chromium may keep it in use.
+        if (!cleared.contains(name)) {
+          try {
+            clearProfileData(store.getProfile(name));
+          } catch (RuntimeException | LinkageError unavailable) {
+            rescan = true;
+            continue;
+          }
+        }
+        try { store.deleteProfile(name); }
+        catch (RuntimeException | LinkageError inUse) { pending.add(name); }
+      }
+      state.edit().putStringSet("retired", pending).putBoolean("retire_scan", rescan).apply();
+    } catch (RuntimeException | LinkageError unavailable) {
+      // Keep the durable scan request and pending deletions for the next supported launch.
+    }
   }
 
   public static void clearAccount (Context context, long accountUserId, boolean testServer) {
     if (accountUserId > 0) {
+      SharedPreferences state = profileState(context);
+      String epoch = epochKey(accountUserId, testServer);
+      // Retire the entire generation before consulting a possibly missing WebView provider.
+      state.edit().putLong(epoch, state.getLong(epoch, 0) + 1).putBoolean("retire_scan", true).commit();
       MiniAppStorage.clearAccount(context, accountUserId, testServer);
       String owner = (testServer ? "test-" : "production-") + accountUserId + "-";
       java.io.File directory = new java.io.File(context.getApplicationInfo().dataDir, "shared_prefs");
@@ -97,30 +150,8 @@ public final class MiniAppPlatform {
           while (aliases.hasMoreElements()) { String name = aliases.nextElement(); if (name.startsWith("miniapp-biometry-" + owner)) keys.deleteEntry(name); }
         } catch (Exception ignored) { }
       });
+      pruneProfiles(state);
     }
-    if (accountUserId <= 0 || !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return;
-    SharedPreferences state = profileState(context);
-    Set<String> pending = new HashSet<>(state.getStringSet("retired", Collections.emptySet()));
-    ProfileStore store = ProfileStore.getInstance();
-    String prefix = (testServer ? "test-" : "") + "tg-miniapp-" + accountUserId + "-";
-    for (String name : store.getAllProfileNames()) {
-      if (!name.startsWith(prefix)) continue;
-      pending.add(name);
-      Profile profile = store.getProfile(name);
-      if (profile != null) {
-        profile.getCookieManager().removeAllCookies(null);
-        profile.getWebStorage().deleteAllData();
-        profile.getGeolocationPermissions().clearAll();
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
-          WebStorageCompat.deleteBrowsingData(profile.getWebStorage(), () -> { });
-        }
-      }
-    }
-    // Never reuse a retired profile after logout, even while Chromium still owns it.
-    String epoch = "epoch_" + testServer + "_" + accountUserId;
-    state.edit().putLong(epoch, state.getLong(epoch, 0) + 1)
-      .putStringSet("retired", pending).apply();
-    pruneProfiles(state);
   }
 
   public boolean install (WebView webView, MiniAppBridgeTransport receiver) {
@@ -170,13 +201,19 @@ public final class MiniAppPlatform {
   }
 
   public void destroy (WebView webView) {
-    stopMedia(); mediaFrames.clear();
-    if (script != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) script.remove();
-    script = null;
-    if (installed && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-      WebViewCompat.removeWebMessageListener(webView, MiniAppBridgeTransport.OBJECT_NAME);
-      WebViewCompat.removeWebMessageListener(webView, MEDIA_BRIDGE);
+    try {
+      stopMedia();
+      if (script != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) script.remove();
+      if (installed && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+        WebViewCompat.removeWebMessageListener(webView, MiniAppBridgeTransport.OBJECT_NAME);
+        WebViewCompat.removeWebMessageListener(webView, MEDIA_BRIDGE);
+      }
+    } catch (RuntimeException | LinkageError unavailable) {
+      // Let the controller finish closing even if the provider disappeared during logout.
+    } finally {
+      mediaFrames.clear();
+      script = null;
+      installed = false;
     }
-    installed = false;
   }
 }
