@@ -112,8 +112,11 @@ public class RoundVideoController extends BasePlaybackController implements
     closePlayer(MODE_CLOSE);
   }
 
+  private final RoundVideoPlaybackGeneration playbackGeneration = new RoundVideoPlaybackGeneration();
+
   @Override
   protected void startPlayback (Tdlib tdlib, TdApi.Message message, boolean byUserRequest, boolean hadObject, Tdlib previousTdlib, int previousFileId) {
+    playbackGeneration.start();
     float currentProgress = 0f;
 
     if (texturePrepared) {
@@ -952,7 +955,9 @@ public class RoundVideoController extends BasePlaybackController implements
     if (VideoDecoders.areVideoDecodersQueried()) {
       showPlaybackError(e);
     } else {
-      VideoDecoders.whenVideoDecodersQueried(() -> UI.post(() -> showPlaybackError(e)));
+      // Stopping the failed player is normal; only a subsequent playback supersedes its error.
+      Runnable showError = playbackGeneration.forCurrent(() -> showPlaybackError(e));
+      VideoDecoders.whenVideoDecodersQueried(() -> UI.post(showError));
     }
   }
 
@@ -968,8 +973,9 @@ public class RoundVideoController extends BasePlaybackController implements
 
   @Override
   public void onPlayerError (@NonNull PlaybackException e) {
+    Runnable stopFailedPlayback = playbackGeneration.forCurrent(this::stopPlayback);
     super.onPlayerError(e);
-    UI.execute(this::stopPlayback);
+    UI.execute(stopFailedPlayback);
   }
 
   @Override

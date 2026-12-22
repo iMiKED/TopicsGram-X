@@ -314,7 +314,7 @@ public abstract class BaseActivity extends FragmentActivity implements View.OnTo
   }
 
   public void removeFromNavigation (View view) {
-    ((ViewGroup) navigation.getValue()).removeView(view);
+    navigation.removeViewUnderHeader(view);
   }
 
   public RoundVideoController getRoundVideoController () {

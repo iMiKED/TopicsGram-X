@@ -123,6 +123,8 @@ public final class Stage8SyntheticInstrumentation extends Instrumentation {
     ForumNavigationRenderChecks.register(cases);
     ForumRailTransitionChecks.register(cases);
     ForumRailCompositionChecks.register(cases);
+    NavigationOverlayChecks.register(cases);
+    ForkUpdateChecks.register(cases);
     ForumListRefreshChecks.register(cases);
     ForumRailBadgeChecks.register(cases);
     ForumMediaSizingChecks.register(cases);

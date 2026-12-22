@@ -466,6 +466,13 @@ public class NavigationController implements Future<View>, ThemeChangeListener, 
     rootView.addView(view, rootView.indexOfChild(headerView));
   }
 
+  public void removeViewUnderHeader (View view) {
+    // getValue() is the forum wrapper, not the direct parent of overlays.
+    if (rootView != null && view.getParent() == rootView) {
+      rootView.removeView(view);
+    }
+  }
+
   private ThemeListenerList themeListeners;
 
   public ThemeListenerList getThemeListeners () {
