@@ -78,7 +78,13 @@ class WebProxyCarrier(
     }
     configure(webView.settings)
     webView.webViewClient = Client()
-    webView.webChromeClient = Chrome()
+    // region @MadeByLLM("gpt-5", id = "webproxy-legacy-compat")
+    webView.webChromeClient = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+      ChromeApi21()
+    } else {
+      Chrome()
+    }
+    // endregion
     webView.setDownloadListener { _, _, _, _, _ -> }
     val script = context.assets.open("webproxy/hardening.js").bufferedReader().use { it.readText() }
     val policy = policy(address)
@@ -480,14 +486,11 @@ class WebProxyCarrier(
     }
   }
 
-  private inner class Chrome : WebChromeClient() {
-    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+  // region @MadeByLLM("gpt-5", id = "webproxy-legacy-compat")
+  // Keep the API 21 callback types out of the class loaded on Dalvik.
+  @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+  private class ChromeApi21 : Chrome() {
     override fun onPermissionRequest(request: android.webkit.PermissionRequest) = request.deny()
-
-    override fun onGeolocationPermissionsShowPrompt(
-      origin: String?,
-      callback: GeolocationPermissions.Callback
-    ) = callback.invoke(origin, false, false)
 
     override fun onShowFileChooser(
       webView: WebView,
@@ -497,6 +500,14 @@ class WebProxyCarrier(
       filePathCallback.onReceiveValue(null)
       return true
     }
+  }
+
+  private open class Chrome : WebChromeClient() {
+    // endregion
+    override fun onGeolocationPermissionsShowPrompt(
+      origin: String?,
+      callback: GeolocationPermissions.Callback
+    ) = callback.invoke(origin, false, false)
 
     override fun onCreateWindow(
       view: WebView,

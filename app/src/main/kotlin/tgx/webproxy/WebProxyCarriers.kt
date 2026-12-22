@@ -22,6 +22,19 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+// region @MadeByLLM("gpt-5", id = "webproxy-legacy-compat")
+// Inline the lookup: a local function capturing NetworkCapabilities adds an API 21
+// parameter to a method on WebProxyCarriers, even on devices that skip the call.
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+internal inline fun webProxyTransport(has: (Int) -> Boolean): String = when {
+  has(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+  has(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+  has(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+  has(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+  else -> "other"
+}
+// endregion
+
 /** Carriers of every account: updates come on threads of TDLib, carriers live on the main thread */
 object WebProxyCarriers {
   private class Key(val accountId: Int, val carrierId: Int) {
@@ -291,22 +304,16 @@ object WebProxyCarriers {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
       val network = connectivity.activeNetwork ?: return "none"
       val capabilities = connectivity.getNetworkCapabilities(network)
-      fun has(transport: Int) = capabilities?.hasTransport(transport) == true
-      if (has(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) &&
-        !has(android.net.NetworkCapabilities.TRANSPORT_VPN)
-      ) {
+      // region @MadeByLLM("gpt-5", id = "webproxy-legacy-compat")
+      val transport = webProxyTransport { capabilities?.hasTransport(it) == true }
+      if (transport == "cellular") {
         return "cellular " + operator()
       }
+      // endregion
       val properties = connectivity.getLinkProperties(network)
       val gateways = properties?.routes.orEmpty().filter { it.isDefaultRoute }
         .mapNotNull { it.gateway?.hostAddress }.sorted()
       val servers = properties?.dnsServers.orEmpty().mapNotNull { it.hostAddress }.sorted()
-      val transport = when {
-        has(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
-        has(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-        has(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
-        else -> "other"
-      }
       return "$transport $gateways $servers"
     }
     @Suppress("DEPRECATION")
