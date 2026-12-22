@@ -15,7 +15,7 @@ public final class ArticleHistory {
   public ArticleHistory (ArticleDocument initial) {
     states.add(initial);
     selections.add(new int[] {-1, 0, 0, 0});
-    bytes = initial.save().length;
+    bytes = initial.serializedSize();
   }
 
   public ArticleDocument current () { return states.get(position); }
@@ -28,13 +28,16 @@ public final class ArticleHistory {
 
   public boolean push (ArticleDocument value) {
     if (value.equals(current())) return false;
-    while (states.size() > position + 1) { bytes -= states.remove(states.size() - 1).save().length; selections.remove(selections.size() - 1); }
+    while (states.size() > position + 1) {
+      bytes -= states.remove(states.size() - 1).serializedSize();
+      selections.remove(selections.size() - 1);
+    }
     states.add(value);
     selections.add(selection());
-    bytes += value.save().length;
+    bytes += value.serializedSize();
     position++;
     while (states.size() > 1 && (states.size() > MAX_STEPS || bytes > MAX_BYTES)) {
-      bytes -= states.remove(0).save().length;
+      bytes -= states.remove(0).serializedSize();
       selections.remove(0);
       position--;
     }

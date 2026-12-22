@@ -38,6 +38,8 @@ public final class ArticleDocument {
     catch (IOException e) { throw new IllegalStateException("Corrupt in-memory article", e); }
   }
 
+  int serializedSize () { return snapshot.length; }
+
   public byte[] save () { return snapshot.clone(); }
 
   /** Compare content after the server consumes sending options and canonicalizes text. */
