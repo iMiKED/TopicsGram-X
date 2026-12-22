@@ -20,7 +20,7 @@ public class ArticleEditingTest {
       new TdApi.InputPageBlockDivider(), new TdApi.InputPageBlockMathematicalExpression("\\sqrt{x}"), new TdApi.InputPageBlockAnchor("anchor"),
       new TdApi.InputPageBlockList(new TdApi.InputPageBlockListItem[] {new TdApi.InputPageBlockListItem(new TdApi.InputPageBlock[] {new TdApi.InputPageBlockParagraph(text("item"))}, true, true, 28, "a")}),
       new TdApi.InputPageBlockBlockQuote(new TdApi.InputPageBlock[] {new TdApi.InputPageBlockParagraph(text("quote"))}, text("author")),
-      new TdApi.InputPageBlockExpandableBlockQuote(text("expandable"), text("author")), new TdApi.InputPageBlockPullQuote(text("pull quote"), text("author")),
+      new TdApi.InputPageBlockExpandableBlockQuote(new TdApi.InputPageBlock[] {new TdApi.InputPageBlockParagraph(text("expandable"))}, text("author")), new TdApi.InputPageBlockPullQuote(text("pull quote"), text("author")),
       new TdApi.InputPageBlockPhoto(new TdApi.InputPhoto(file, null, null, new int[0], 800, 600), caption(), true),
       new TdApi.InputPageBlockVideo(new TdApi.InputVideo(file, null, null, 0, new int[0], 10, 640, 480, true), caption(), true),
       new TdApi.InputPageBlockAnimation(new TdApi.InputAnimation(file, null, new int[0], 3, 320, 240), caption(), true),
@@ -41,6 +41,91 @@ public class ArticleEditingTest {
     assertEquals("ab.", ((TdApi.PageBlockList) preview.blocks[7]).items[0].label);
     assertEquals(original, ArticleDocument.received(preview));
     assertNull(ArticleValidator.validate(original.toInput(), limits()));
+  }
+
+  @Test public void nestedExpandableQuotesRetainMediaButtonOrderAndCredit () throws Exception {
+    TdApi.InputPageBlockPhoto photo = new TdApi.InputPageBlockPhoto(
+      new TdApi.InputPhoto(new TdApi.InputFileId(42), null, null, new int[0], 800, 600), caption(), true);
+    TdApi.InlineButton button = new TdApi.InlineButton(
+      new TdApi.RichTexts(new TdApi.RichText[] {new TdApi.RichTextCustomEmoji(77, "⭐"), text("Copy")}),
+      new TdApi.ButtonStylePrimary(), new TdApi.InlineKeyboardButtonTypeCopyText("payload"));
+    TdApi.InputPageBlockButtonRow row = new TdApi.InputPageBlockButtonRow(
+      new TdApi.InlineButton[] {button}, new TdApi.PageBlockHorizontalAlignmentCenter());
+    TdApi.InputPageBlockExpandableBlockQuote inner = new TdApi.InputPageBlockExpandableBlockQuote(
+      new TdApi.InputPageBlock[] {row, photo}, new TdApi.RichTextItalic(text("inner")));
+    TdApi.InputPageBlockExpandableBlockQuote outer = new TdApi.InputPageBlockExpandableBlockQuote(
+      new TdApi.InputPageBlock[] {new TdApi.InputPageBlockParagraph(text("first")), inner}, null);
+    TdApi.InputRichMessage working = input(outer);
+    assertEquals(5, ArticleEditorTree.entries(working).size());
+    assertEquals(1, ArticleEditorTree.fields(outer).size());
+    ArticleEditorTree.TextField credit = ArticleEditorTree.fields(outer).get(0);
+    assertEquals(ArticleEditorTree.FieldName.CREDIT, credit.name);
+    credit.set.accept(new TdApi.RichTextBold(text("outer")));
+    ArticleEditorTree.children(inner).get(0).move(1, -1);
+    assertNull(ArticleValidator.validate(working, limits()));
+    assertEquals(ArticleValidator.Problem.DEPTH, ArticleValidator.validate(working,
+      new ArticleValidator.Limits(100, 20, 2, 10, 10)));
+    assertEquals(ArticleValidator.Problem.MEDIA_COUNT, ArticleValidator.validate(working,
+      new ArticleValidator.Limits(100, 20, 16, 0, 10)));
+    ArticleDocument edited = new ArticleDocument(working);
+    ArticleDocument reopened = ArticleDocument.restore(edited.save());
+    TdApi.RichMessage preview = new ArticlePreviewMapper(file ->
+      new TdApi.File(((TdApi.InputFileId) file).id, 100, 100, null, null)).preview(reopened);
+    assertEquals("first\ncaption\ncredit\n⭐Copy\ninner\nouter", ArticleRichText.preview(preview, 100));
+    TdApi.PageBlockExpandableBlockQuote result = (TdApi.PageBlockExpandableBlockQuote) preview.blocks[0];
+    assertTrue(result.credit instanceof TdApi.RichTextBold);
+    TdApi.PageBlockExpandableBlockQuote nested = (TdApi.PageBlockExpandableBlockQuote) result.blocks[1];
+    assertTrue(nested.blocks[0] instanceof TdApi.PageBlockPhoto);
+    assertTrue(nested.blocks[1] instanceof TdApi.PageBlockButtonRow);
+    assertEquals(edited, ArticleDocument.received((TdApi.RichMessage) ArticleCodec.decode(ArticleCodec.encode(preview))));
+  }
+
+  @Test public void quoteRowsKeepExpansionOnRebuildAndOpenOnlyTheTargetBranch () {
+    TdApi.PageBlockParagraph body = new TdApi.PageBlockParagraph(text("body"));
+    TdApi.PageBlockDetails inner = new TdApi.PageBlockDetails(text("inner"),
+      new TdApi.PageBlock[] {new TdApi.PageBlockAnchor("target"), body}, false);
+    TdApi.PageBlockExpandableBlockQuote quote = new TdApi.PageBlockExpandableBlockQuote(
+      new TdApi.PageBlock[] {body, inner}, text("author"));
+    TdApi.PageBlockExpandableBlockQuote sibling = new TdApi.PageBlockExpandableBlockQuote(
+      new TdApi.PageBlock[] {new TdApi.PageBlockDivider()}, null);
+    TdApi.RichMessage display = new TdApi.RichMessage(new TdApi.PageBlock[] {sibling, quote}, true, true);
+    byte[] original = ArticleCodec.encode(display);
+    TdApi.PageBlockDetails row = ArticleNavigation.quoteDetails(quote);
+    assertFalse(row.isOpen);
+    TdApi.PageBlockBlockQuote wrapped = (TdApi.PageBlockBlockQuote) row.blocks[0];
+    assertSame(quote.blocks, wrapped.blocks);
+    assertSame(quote.credit, wrapped.credit);
+    row.isOpen = true;
+    assertTrue(ArticleNavigation.quoteDetails(quote).isOpen);
+    assertFalse(ArticleNavigation.quoteDetails(ArticleCodec.copy(quote, TdApi.PageBlockExpandableBlockQuote.class)).isOpen);
+    assertArrayEquals(original, ArticleCodec.encode(display));
+    row.isOpen = false;
+    assertFalse(ArticleNavigation.revealAnchor(display, "absent"));
+    assertFalse(row.isOpen);
+    assertTrue(ArticleNavigation.revealAnchor(display, "target"));
+    assertTrue(row.isOpen);
+    assertTrue(inner.isOpen);
+    assertFalse(ArticleNavigation.quoteDetails(sibling).isOpen);
+    assertNull(ArticleNavigation.quoteDetails(new TdApi.PageBlockExpandableBlockQuote(new TdApi.PageBlock[] {body}, null)));
+  }
+
+  @Test public void unsupportedQuoteChildrenAreReadOnlyNotDropped () {
+    TdApi.PageBlockThinking thinking = new TdApi.PageBlockThinking(text("pending"));
+    TdApi.RichMessage message = new TdApi.RichMessage(new TdApi.PageBlock[] {
+      new TdApi.PageBlockExpandableBlockQuote(new TdApi.PageBlock[] {
+        new TdApi.PageBlockParagraph(text("before")), thinking, new TdApi.PageBlockParagraph(text("after"))
+      }, null)
+    }, false, true);
+    byte[] before = ArticleCodec.encode(message);
+    ArticleMapper.Uneditable problem = assertThrows(ArticleMapper.Uneditable.class, () -> ArticleDocument.received(message));
+    assertEquals(thinking.getConstructor(), problem.constructor);
+    assertArrayEquals(before, ArticleCodec.encode(message));
+    TdApi.InputPageBlockExpandableBlockQuote quote = new TdApi.InputPageBlockExpandableBlockQuote(
+      new TdApi.InputPageBlock[] {new TdApi.InputPageBlockThinking(text("pending"))}, null);
+    assertEquals(ArticleValidator.Problem.READ_ONLY, ArticleValidator.validate(input(quote), limits()));
+    assertThrows(IllegalArgumentException.class, () -> new ArticlePreviewMapper(file -> null).preview(new ArticleDocument(input(quote))));
+    quote.blocks = new TdApi.InputPageBlock[0];
+    assertEquals(ArticleValidator.Problem.STRUCTURE, ArticleValidator.validate(input(quote), limits()));
   }
 
   @Test public void editingNestedListGroupPreservesParentAndSibling () {

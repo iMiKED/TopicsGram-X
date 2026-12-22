@@ -165,6 +165,23 @@ public final class ArticleEditorChecks {
     fixture.focus(1, 0); fixture.view.listStyle(3);
     require(fixture.view.selectedListStyle() == 3 && fixture.view.canOutdent(), "Checklist menu state is incorrect");
     fixture.view.listStyle(0); require(fixture.view.selectedListStyle() == 0, "None did not exit the list");
+
+    TdApi.InputPageBlockParagraph last = paragraph("last");
+    TdApi.RichText credit = new TdApi.RichTextItalic(text("author"));
+    TdApi.InputPageBlockExpandableBlockQuote expandable = new TdApi.InputPageBlockExpandableBlockQuote(
+      new TdApi.InputPageBlock[] {paragraph("first"), last}, credit);
+    Fixture nested = new Fixture(context, expandable);
+    nested.focus(2, 0);
+    require(!nested.view.canChangeTextStyle(), "Credit can replace the whole quote");
+    nested.focus(0, 0);
+    require(nested.view.selectedBlock() == expandable, "Nested quote selection was lost");
+    nested.view.convert(value -> new TdApi.InputPageBlockSectionHeading(value, 2));
+    require(nested.blocks()[0] == expandable && expandable.blocks[0] instanceof TdApi.InputPageBlockSectionHeading &&
+      expandable.blocks[1] == last && expandable.credit == credit, "Formatting a child changed its container or siblings");
+    nested.focus(1, 0);
+    nested.view.toggleQuoteSelection();
+    require(nested.blocks().length == 3 && nested.blocks()[1] == last &&
+      ((TdApi.InputPageBlockFooter) nested.blocks()[2]).footer == credit, "Unwrapping the quote lost a child or the credit");
   }
   public static void selectionToolbar (Context context) throws Exception {
     PresentationActivity activity = allocate(PresentationActivity.class); activity.attachPresentation(context);

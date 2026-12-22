@@ -14,6 +14,8 @@ import android.widget.FrameLayout;
 import org.drinkless.tdlib.TdApi;
 import org.thunderdog.challegram.component.chat.MessagesManager;
 import org.thunderdog.challegram.data.PageBlock;
+import org.thunderdog.challegram.data.PageBlockButtons;
+import org.thunderdog.challegram.data.PageBlockExpandableQuote;
 import org.thunderdog.challegram.data.PageBlockMedia;
 import org.thunderdog.challegram.data.PageBlockRichText;
 import org.thunderdog.challegram.data.TGMessageArticle;
@@ -99,6 +101,7 @@ public final class ArticleBodyViewChecks {
   }
 
   public static void richTextRows (Context context) throws Exception {
+    expandableQuotes();
     TGMessageArticle message = message(0);
     TdApi.RichText reference = new TdApi.RichTextReference("paragraph-id", new TdApi.RichTexts(new TdApi.RichText[] {
       new TdApi.RichTextBold(new TdApi.RichTextPlain("Bold introduction. ")),
@@ -159,6 +162,37 @@ public final class ArticleBodyViewChecks {
       java.io.File file = new java.io.File(context.getFilesDir(), "article-native-blocks.png");
       try (java.io.FileOutputStream output = new java.io.FileOutputStream(file)) { bitmap.compress(Bitmap.CompressFormat.PNG, 100, output); }
     } finally { body.performDestroy(); bitmap.recycle(); }
+  }
+
+  private static void expandableQuotes () throws Exception {
+    MessagesController controller = allocate(MessagesController.class);
+    TdApi.PageBlockParagraph paragraph = new TdApi.PageBlockParagraph(new TdApi.RichTextPlain("Quoted paragraph"));
+    TdApi.PageBlockPhoto photo = new TdApi.PageBlockPhoto(null, null, "", false);
+    TdApi.PageBlockButtonRow buttons = new TdApi.PageBlockButtonRow(new TdApi.InlineButton[] {
+      new TdApi.InlineButton(new TdApi.RichTextPlain("Copy"), new TdApi.ButtonStylePrimary(),
+        new TdApi.InlineKeyboardButtonTypeCopyText("payload"))
+    }, new TdApi.PageBlockHorizontalAlignmentCenter());
+    TdApi.RichText credit = new TdApi.RichTextItalic(new TdApi.RichTextPlain("Author"));
+    TdApi.RichMessage article = new TdApi.RichMessage(new TdApi.PageBlock[] {
+      new TdApi.PageBlockExpandableBlockQuote(new TdApi.PageBlock[] {paragraph}, credit),
+      new TdApi.PageBlockExpandableBlockQuote(new TdApi.PageBlock[] {paragraph, photo, buttons}, credit)
+    }, false, true);
+    List<PageBlock> rows = PageBlock.parseArticle(controller, article, null);
+    require(rows.size() == 2 && rows.get(0) instanceof PageBlockExpandableQuote, "Single paragraph quote changed renderer");
+    require(rows.get(1).getOriginalBlock() instanceof TdApi.PageBlockDetails, "Structured quote lacks a collapsible header");
+    TdApi.PageBlockDetails header = (TdApi.PageBlockDetails) rows.get(1).getOriginalBlock();
+    header.isOpen = true;
+    rows = PageBlock.parseArticle(controller, article, null);
+    try {
+      require(rows.size() == 6 && rows.get(2).getOriginalBlock() == paragraph, "Expanded quote lost text or order");
+      require(rows.get(3) instanceof PageBlockMedia && rows.get(3).getOriginalBlock() == photo, "Quote lost photo");
+      require(rows.get(4) instanceof PageBlockButtons && rows.get(4).getOriginalBlock() == buttons, "Quote lost native button row");
+      require(((TdApi.PageBlockBlockQuote) rows.get(5).getOriginalBlock()).credit == credit, "Quote lost credit");
+    } finally {
+      for (PageBlock row : rows) if (row instanceof PageBlockButtons) ((PageBlockButtons) row).performDestroy();
+    }
+    header.isOpen = false;
+    require(PageBlock.parseArticle(controller, article, null).size() == 2, "Collapsed quote left child rows bound");
   }
 
   public static void albumCaptions (Context context) throws Exception {

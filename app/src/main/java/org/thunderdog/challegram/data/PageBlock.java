@@ -587,7 +587,12 @@ public abstract class PageBlock {
       }
       case TdApi.PageBlockExpandableBlockQuote.CONSTRUCTOR: {
         TdApi.PageBlockExpandableBlockQuote quote = (TdApi.PageBlockExpandableBlockQuote) block;
-        context.process(new PageBlockExpandableQuote(parent, quote, context.quoteLevel(), openParameters), out);
+        TdApi.PageBlockDetails details = PageBlockExpandableQuote.detailsFor(quote);
+        if (details != null) {
+          parse(parent, out, context, details, openParameters);
+        } else {
+          context.process(new PageBlockExpandableQuote(parent, quote, context.quoteLevel(), openParameters), out);
+        }
         break;
       }
       case TdApi.PageBlockUnsupported.CONSTRUCTOR: {

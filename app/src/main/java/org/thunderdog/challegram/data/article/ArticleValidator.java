@@ -44,6 +44,10 @@ public final class ArticleValidator {
         invalid[0] |= items.length == 0;
         for (TdApi.InputPageBlockListItem item : items) invalid[0] |= item.blocks.length == 0 || item.value < 0 || (item.value == 0) != (items[0].value == 0) || !("".equals(item.type) || "1".equals(item.type) || "a".equals(item.type) || "A".equals(item.type) || "i".equals(item.type) || "I".equals(item.type));
       }
+      if (value instanceof TdApi.InputPageBlockExpandableBlockQuote) {
+        TdApi.InputPageBlock[] blocks = ((TdApi.InputPageBlockExpandableBlockQuote) value).blocks;
+        invalid[0] |= blocks == null || blocks.length == 0;
+      }
       if (value instanceof TdApi.InputPageBlockCollage) invalid[0] |= !isGallery(((TdApi.InputPageBlockCollage) value).blocks);
       if (value instanceof TdApi.InputPageBlockSlideshow) invalid[0] |= !isGallery(((TdApi.InputPageBlockSlideshow) value).blocks);
       if (value instanceof TdApi.InputPageBlockButtonRow) invalid[0] |= ((TdApi.InputPageBlockButtonRow) value).buttons.length == 0;

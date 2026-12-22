@@ -254,7 +254,7 @@ public final class ArticleDocumentView extends LinearLayout implements me.vkryl.
   private ArticleEditorTree.Entry findQuote (ArticleEditorTree.Group group, TdApi.InputPageBlock target, ArticleEditorTree.Entry parent) {
     for (int i = 0; i < group.blocks().length; i++) {
       ArticleEditorTree.Entry entry = new ArticleEditorTree.Entry(group, i, 0);
-      boolean quote = entry.block instanceof TdApi.InputPageBlockBlockQuote || entry.block instanceof TdApi.InputPageBlockExpandableBlockQuote || entry.block instanceof TdApi.InputPageBlockPullQuote;
+      boolean quote = isQuoteContainer(entry.block) || entry.block instanceof TdApi.InputPageBlockPullQuote;
       if (entry.block == target) return quote ? entry : parent;
       for (ArticleEditorTree.Group child : ArticleEditorTree.children(entry.block)) {
         ArticleEditorTree.Entry found = findQuote(child, target, quote ? entry : parent);
@@ -274,7 +274,7 @@ public final class ArticleDocumentView extends LinearLayout implements me.vkryl.
   public boolean canChangeTextStyle () {
     ArticleEditorTree.Entry entry = focusedEntry(); if (entry == null) return false;
     TdApi.InputPageBlock block = entry.block;
-    boolean supported = block instanceof TdApi.InputPageBlockParagraph || block instanceof TdApi.InputPageBlockSectionHeading || block instanceof TdApi.InputPageBlockPreformatted || block instanceof TdApi.InputPageBlockFooter || block instanceof TdApi.InputPageBlockPullQuote || block instanceof TdApi.InputPageBlockExpandableBlockQuote;
+    boolean supported = block instanceof TdApi.InputPageBlockParagraph || block instanceof TdApi.InputPageBlockSectionHeading || block instanceof TdApi.InputPageBlockPreformatted || block instanceof TdApi.InputPageBlockFooter || block instanceof TdApi.InputPageBlockPullQuote;
     if (!supported) return false;
     for (ArticleTextInput input : inputs) if (entries.get(input).block == block) return input == focused;
     return false;
@@ -356,6 +356,13 @@ public final class ArticleDocumentView extends LinearLayout implements me.vkryl.
       }
       return;
     }
+    if (block instanceof TdApi.InputPageBlockThinking) {
+      TextView unsupported = new TextView(getContext());
+      unsupported.setText(Lang.getString(R.string.ArticleUnsupportedBlock));
+      unsupported.setTextColor(Theme.textDecentColor());
+      section.addView(unsupported);
+      return;
+    }
     if (block instanceof TdApi.InputPageBlockTable) {
       TdApi.InputPageBlockTable table = (TdApi.InputPageBlockTable) block;
       ArticleTextInput caption = input(entry, table.caption, value -> table.caption = value, false); caption.setGravity(Gravity.CENTER); caption.setTypeface(null, Typeface.BOLD); caption.setHint(Lang.getString(R.string.ArticleTableTitle)); section.addView(caption);
@@ -381,9 +388,9 @@ public final class ArticleDocumentView extends LinearLayout implements me.vkryl.
       if (details.isOpen) { LinearLayout children = column(); children.setPadding(Screen.dp(28), 0, 0, 0); section.addView(children); renderGroup(children, ArticleEditorTree.children(block).get(0), entry.depth + 1, null); }
       return;
     }
-    boolean quote = block instanceof TdApi.InputPageBlockBlockQuote || block instanceof TdApi.InputPageBlockExpandableBlockQuote || block instanceof TdApi.InputPageBlockPullQuote;
+    boolean quote = isQuoteContainer(block) || block instanceof TdApi.InputPageBlockPullQuote;
     if (quote) { section.setPadding(Screen.dp(12), Screen.dp(4), Screen.dp(8), Screen.dp(4)); section.setBackground(ArticleEditorPopup.background(0x18888888, 4)); }
-    if (block instanceof TdApi.InputPageBlockBlockQuote) renderGroup(section, ArticleEditorTree.children(block).get(0), entry.depth + 1, null);
+    if (isQuoteContainer(block)) renderGroup(section, ArticleEditorTree.children(block).get(0), entry.depth + 1, null);
     if (ArticleEditorTree.isMedia(block)) delegate.media(entry, section);
     if (block instanceof TdApi.InputPageBlockCollage || block instanceof TdApi.InputPageBlockSlideshow) {
       ArticleEditorTree.Group children = ArticleEditorTree.children(block).get(0);
@@ -547,22 +554,27 @@ public final class ArticleDocumentView extends LinearLayout implements me.vkryl.
     if (!canChangeTextStyle()) return;
     ArticleEditorTree.Entry quote = focusedQuote();
     TdApi.InputPageBlock block = converter.apply(focused.richText()); entry.group.replace(entry.index, block);
+    // A style change inside an expandable quote must not unfold its siblings.
     if (quote != null && quote.block != entry.block && quote.block instanceof TdApi.InputPageBlockBlockQuote) unwrapQuote(quote);
     structural(block, focused.getSelectionStart());
   }
+  private static boolean isQuoteContainer (TdApi.InputPageBlock block) {
+    return block instanceof TdApi.InputPageBlockBlockQuote || block instanceof TdApi.InputPageBlockExpandableBlockQuote;
+  }
   private void unwrapQuote (ArticleEditorTree.Entry quote) {
-    TdApi.InputPageBlockBlockQuote block = (TdApi.InputPageBlockBlockQuote) quote.block;
+    TdApi.InputPageBlock[] blocks = ArticleEditorTree.children(quote.block).get(0).blocks();
+    TdApi.RichText credit = ArticleEditorTree.fields(quote.block).get(0).value;
     quote.group.remove(quote.index);
     int position = quote.index;
-    for (TdApi.InputPageBlock child : block.blocks) quote.group.insert(position++, child);
-    if (!ArticleRichText.plain(block.credit).isEmpty()) quote.group.insert(position, new TdApi.InputPageBlockFooter(block.credit));
+    for (TdApi.InputPageBlock child : blocks) quote.group.insert(position++, child);
+    if (!ArticleRichText.plain(credit).isEmpty()) quote.group.insert(position, new TdApi.InputPageBlockFooter(credit));
   }
   public void toggleQuoteSelection () {
     if (hasMultipleSelection()) { replaceSelectedBlocks(new TdApi.InputPageBlock[] {new TdApi.InputPageBlockBlockQuote(selectedBlocks(), new TdApi.RichTextPlain(""))}); return; }
     ArticleEditorTree.Entry entry = focusedEntry(); if (entry == null || focused == null || !canChangeTextStyle()) return;
     ArticleEditorTree.Entry quote = focusedQuote();
     if (quote != null) {
-      if (quote.block instanceof TdApi.InputPageBlockBlockQuote) { unwrapQuote(quote); structural(entry.block, focused.getSelectionStart()); }
+      if (isQuoteContainer(quote.block)) { unwrapQuote(quote); structural(entry.block, focused.getSelectionStart()); }
       else convert(TdApi.InputPageBlockParagraph::new);
       return;
     }

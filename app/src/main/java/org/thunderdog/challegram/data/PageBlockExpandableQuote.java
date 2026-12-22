@@ -8,6 +8,7 @@ import android.view.View;
 import org.drinkless.tdlib.TdApi;
 import org.thunderdog.challegram.R;
 import org.thunderdog.challegram.core.Lang;
+import org.thunderdog.challegram.data.article.ArticleNavigation;
 import org.thunderdog.challegram.loader.ComplexReceiver;
 import org.thunderdog.challegram.loader.Receiver;
 import org.thunderdog.challegram.navigation.ViewController;
@@ -21,8 +22,27 @@ public final class PageBlockExpandableQuote extends PageBlockRichText {
   private boolean expanded;
   private int fullHeight, visibleHeight;
   private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+  /** Complex quotes use the native details parser so each child keeps its own
+   * view, media receiver, button listener, list position and click callback. */
+  static TdApi.PageBlockDetails detailsFor (TdApi.PageBlockExpandableBlockQuote quote) {
+    TdApi.PageBlockDetails details = ArticleNavigation.quoteDetails(quote);
+    if (details != null) details.header = new TdApi.RichTextPlain(Lang.getString(R.string.ArticleExpandableQuote));
+    return details;
+  }
+
+  private static TdApi.RichText paragraph (TdApi.PageBlockExpandableBlockQuote quote) {
+    if (quote.blocks == null || quote.blocks.length != 1 || !(quote.blocks[0] instanceof TdApi.PageBlockParagraph)) {
+      return new TdApi.RichTextPlain(Lang.getString(R.string.ArticleUnsupportedBlock));
+    }
+    TdApi.RichText text = ((TdApi.PageBlockParagraph) quote.blocks[0]).text;
+    return Td.isEmpty(quote.credit) ? text : new TdApi.RichTexts(new TdApi.RichText[] {
+      text, new TdApi.RichTextPlain("\n"), new TdApi.RichTextItalic(quote.credit)
+    });
+  }
+
   public PageBlockExpandableQuote (ViewController<?> context, TdApi.PageBlockExpandableBlockQuote quote, int quoteLevel, TdlibUi.UrlOpenParameters parameters) {
-    super(context, quote, Td.isEmpty(quote.credit) ? quote.text : new TdApi.RichTexts(new TdApi.RichText[] {quote.text, new TdApi.RichTextPlain("\n"), new TdApi.RichTextItalic(quote.credit)}), quoteLevel + 1, 16f, false, parameters);
+    super(context, quote, paragraph(quote), quoteLevel + 1, 16f, false, parameters);
     label.setTextSize(Screen.dp(14f));
   }
   @Override protected int computeHeight (View view, int width) {

@@ -22,20 +22,34 @@ import java.util.Properties;
 import static org.junit.Assert.*;
 
 public class ArticleCodecTest {
+  private static final String SCHEMA_1826 = "6c90532b6d9c78c56d1723866d7d495d4a54cb87444c38cfbdcfbe76de0e6333";
+  private static final String[] FIXTURES_1826 = {
+    "input", "received", "transfer", "publicChat", "editableInput", "editableReceived"
+  };
   private static final String[] FIXTURES = {
     "publicChat", "phoneNumber", "userToken", "input", "received"
   };
 
   private static byte[] fixture (String name) throws IOException {
+    return fixture("legacy", ArticleCodecLegacyFixtures.SCHEMA, name);
+  }
+
+  private static byte[] fixture1826 (String name) throws IOException {
+    return fixture("1826", SCHEMA_1826, name);
+  }
+
+  private static byte[] fixture (String version, String expectedSchema, String name) throws IOException {
     Properties fixtures = new Properties();
     try (InputStream stream = ArticleCodecTest.class.getResourceAsStream(
-      "/article-codec/legacy-art1.properties"
+      "/article-codec/" + version + "-art1.properties"
     )) {
-      assertNotNull("Missing frozen legacy fixtures", stream);
+      assertNotNull("Missing frozen " + version + " fixtures", stream);
       fixtures.load(stream);
     }
-    assertEquals(ArticleCodecLegacyFixtures.SCHEMA, fixtures.getProperty("schema"));
-    return Base64.getDecoder().decode(fixtures.getProperty(name));
+    assertEquals(expectedSchema, fixtures.getProperty("schema"));
+    byte[] bytes = Base64.getDecoder().decode(fixtures.getProperty(name));
+    assertEquals(expectedSchema, schema(bytes));
+    return bytes;
   }
 
   private static TdApi.Object expected (String name) {
@@ -192,6 +206,7 @@ public class ArticleCodecTest {
     byte[] saved = ArticleCodec.encode(current);
     for (int count = 0; count < 5; count++) {
       assertEquals(Arrays.asList("", "", ""), tokens(ArticleCodec.decode(fixture("input"))));
+      assertEquals(Arrays.asList("synthetic-1826"), tokens(ArticleCodec.decode(fixture1826("publicChat"))));
       assertEquals(
         Arrays.asList("current-token", "current-token", "current-token"),
         tokens(ArticleCodec.decode(saved))
@@ -200,29 +215,112 @@ public class ArticleCodecTest {
   }
 
   @Test public void unknownSchemaIsRejectedBeforeReadingPayload () throws Exception {
-    for (byte[] bytes : new byte[][] {fixture("input"), ArticleCodec.encode(expected("input"))}) {
-      byte[] unknown = withSchema(bytes, "0" + ArticleCodec.SCHEMA.substring(1));
+    for (byte[] bytes : new byte[][] {fixture("input"), fixture1826("input"), ArticleCodec.encode(expected("input"))}) {
+      byte[] unknown = withSchema(bytes, "x" + ArticleCodec.SCHEMA.substring(1));
       IOException error = assertThrows(IOException.class, () -> ArticleCodec.decode(unknown));
       assertEquals("Unsupported article snapshot version", error.getMessage());
     }
   }
 
-  @Test public void allTruncationsAndTrailingDataAreRejectedInBothVersions () throws Exception {
-    for (String name : FIXTURES) {
-      byte[] legacy = fixture(name);
-      byte[] current = ArticleCodec.encode(ArticleCodec.decode(legacy));
-      for (byte[] bytes : new byte[][] {legacy, current}) {
-        for (int length = 0; length < bytes.length; length++) {
-          byte[] truncated = Arrays.copyOf(bytes, length);
-          assertThrows(
-            name + " length " + length,
-            IOException.class,
-            () -> ArticleCodec.decode(truncated)
-          );
-        }
-        byte[] trailing = Arrays.copyOf(bytes, bytes.length + 1);
-        assertThrows(IOException.class, () -> ArticleCodec.decode(trailing));
+  @Test public void allTruncationsAndTrailingDataAreRejectedInAllVersions () throws Exception {
+    for (String name : FIXTURES) checkTruncations(name, fixture(name));
+    for (String name : FIXTURES_1826) checkTruncations(name, fixture1826(name));
+  }
+
+  private static void checkTruncations (String name, byte[] original) throws IOException {
+    byte[] current = ArticleCodec.encode(ArticleCodec.decode(original));
+    for (byte[] bytes : new byte[][] {original, current}) {
+      for (int length = 0; length < bytes.length; length++) {
+        byte[] truncated = Arrays.copyOf(bytes, length);
+        byte[] before = truncated.clone();
+        assertThrows(name + " length " + length, IOException.class, () -> ArticleCodec.decode(truncated));
+        assertArrayEquals(before, truncated);
       }
+      byte[] trailing = Arrays.copyOf(bytes, bytes.length + 1);
+      assertThrows(IOException.class, () -> ArticleCodec.decode(trailing));
+    }
+  }
+
+  @Test public void publishedQuotesMigrateToOneParagraphIncludingCreditButtonAndTransfer () throws Exception {
+    byte[] original = fixture1826("input");
+    ArticleDocument document = ArticleDocument.restore(original);
+    TdApi.InputRichMessage input = document.toInput();
+    assertTrue(input.isRtl);
+    assertTrue(input.detectAutomaticBlocks);
+    TdApi.InputPageBlockExpandableBlockQuote quote = (TdApi.InputPageBlockExpandableBlockQuote)
+      ((TdApi.RichMessageSourceBlocks) input.source).blocks[0];
+    assertEquals(1, quote.blocks.length);
+    TdApi.RichTexts body = (TdApi.RichTexts) ((TdApi.InputPageBlockParagraph) quote.blocks[0]).text;
+    assertEquals("Цитата 1826", ArticleRichText.plain(((TdApi.RichTextBold) body.texts[0]).text));
+    assertEquals("Автор", ArticleRichText.plain(((TdApi.RichTextItalic) quote.credit).text));
+    TdApi.InlineButton button = ((TdApi.RichTextButton) body.texts[1]).button;
+    assertEquals("⭐Transfer", ArticleRichText.plain(button.text));
+    assertEquals(1234567890123L, ((TdApi.RichTextCustomEmoji) ((TdApi.RichTexts) button.text).texts[0]).customEmojiId);
+    assertTrue(button.style instanceof TdApi.ButtonStylePrimary);
+    assertEquals("fixture", ((TdApi.InlineKeyboardButtonTypeSwitchInline) button.type).query);
+    List<TdApi.InternalLinkTypeTonWalletTransfer> transfers = new ArrayList<>();
+    ArticleCodec.visit(button, (node, depth) -> {
+      if (node instanceof TdApi.InternalLinkTypeTonWalletTransfer) transfers.add((TdApi.InternalLinkTypeTonWalletTransfer) node);
+    });
+    assertEquals(1, transfers.size());
+    assertEquals(9876543210L, transfers.get(0).gramAmount);
+    assertEquals("article_fixture", ((TdApi.TonWalletTransferReceiverUser) transfers.get(0).receiver).username);
+    TdApi.RichMessage received = (TdApi.RichMessage) ArticleCodec.decode(fixture1826("received"));
+    TdApi.RichMessage preview = new ArticlePreviewMapper(file -> null).preview(document);
+    assertArrayEquals(ArticleCodec.encode(received), ArticleCodec.encode(preview));
+    assertEquals(1, ((TdApi.PageBlockExpandableBlockQuote) received.blocks[0]).blocks.length);
+    assertThrows(ArticleMapper.Uneditable.class, () -> ArticleDocument.received(received));
+    assertEquals(ArticleCodec.SCHEMA, schema(document.save()));
+    assertEquals(document, ArticleDocument.restore(document.save()));
+    assertArrayEquals(fixture1826("input"), original);
+  }
+
+  @Test public void editableOldQuoteSurvivesEditPreviewAndReopenInBothLayouts () throws Exception {
+    // Both old layouts use exactly these wire IDs for a URL quote. Exercise the
+    // legacy branch synthetically too, separately from its frozen real fixtures.
+    for (String version : new String[] {SCHEMA_1826, ArticleCodecLegacyFixtures.SCHEMA}) {
+      byte[] original = withSchema(fixture1826("editableInput"), version);
+      byte[] received = withSchema(fixture1826("editableReceived"), version);
+      ArticleDocument document = ArticleDocument.restore(original);
+      assertEquals(document, ArticleDocument.received((TdApi.RichMessage) ArticleCodec.decode(received)));
+      TdApi.InputRichMessage working = document.toInput();
+      List<ArticleEditorTree.Entry> entries = ArticleEditorTree.entries(working);
+      assertEquals(2, entries.size());
+      assertEquals(1, entries.get(1).depth);
+      ArticleEditorTree.TextField body = ArticleEditorTree.fields(entries.get(1).block).get(0);
+      TdApi.RichTextUrl url = (TdApi.RichTextUrl) body.value;
+      assertEquals(url.url, ArticleRichText.plain(url.text));
+      assertTrue(url.isCached);
+      body.set.accept(new TdApi.RichTextBold(url));
+      ArticleDocument edited = new ArticleDocument(working);
+      TdApi.RichMessage preview = new ArticlePreviewMapper(file -> null).preview(edited);
+      assertTrue(preview.isRtl);
+      assertEquals("https://example.org\nCredit", ArticleRichText.preview(preview, 100));
+      assertEquals(edited, ArticleDocument.received(preview));
+      assertEquals(edited, ArticleDocument.restore(edited.save()));
+      assertNotEquals(document, edited);
+      assertEquals(document, ArticleDocument.restore(original));
+    }
+  }
+
+  @Test public void transferAndBotInviteAreOnlyReadWithTheirOwnWireIds () throws Exception {
+    byte[] old = fixture1826("transfer");
+    assertEquals(-1697768710, ByteBuffer.wrap(old).getInt(payloadOffset(old)));
+    byte[] current = ArticleCodec.encode(ArticleCodec.decode(old));
+    assertEquals(9715338, ByteBuffer.wrap(current).getInt(payloadOffset(current)));
+    assertArrayEquals(withInt(withSchema(old, ArticleCodec.SCHEMA), payloadOffset(old), 9715338), current);
+    byte[] invite = ArticleCodec.encode(new TdApi.InternalLinkTypeBotInvite("fixture_bot"));
+    assertEquals("fixture_bot", ((TdApi.InternalLinkTypeBotInvite) ArticleCodec.decode(invite)).botUsername);
+    for (byte[] bytes : new byte[][] {old, current, invite}) {
+      assertThrows(IOException.class, () -> ArticleCodec.decode(withSchema(bytes, ArticleCodecLegacyFixtures.SCHEMA)));
+    }
+    assertThrows(IOException.class, () -> ArticleCodec.decode(withSchema(invite, SCHEMA_1826)));
+    for (String name : new String[] {"transfer", "editableInput", "editableReceived"}) {
+      byte[] previous = fixture1826(name);
+      byte[] saved = ArticleCodec.encode(ArticleCodec.decode(previous));
+      assertThrows(IOException.class, () -> ArticleCodec.decode(withSchema(previous, ArticleCodec.SCHEMA)));
+      assertThrows(IOException.class, () -> ArticleCodec.decode(withSchema(saved, SCHEMA_1826)));
+      assertThrows(IOException.class, () -> ArticleCodec.decode(withSchema(saved, ArticleCodecLegacyFixtures.SCHEMA)));
     }
   }
 
@@ -275,6 +373,42 @@ public class ArticleCodecTest {
     assertThrows(IOException.class, () -> ArticleCodec.decode(null));
     byte[] oversized = new byte[16 * 1024 * 1024 + 1];
     assertThrows(IOException.class, () -> ArticleCodec.decode(oversized));
+  }
+
+  @Test public void expandableQuoteBoundsAndCorruptionDoNotChangeSource () throws Exception {
+    assertThrows(IOException.class, () -> ArticleDocument.restore(new byte[0]));
+    assertEquals(ArticleDocument.empty(), ArticleDocument.restore(ArticleDocument.empty().save()));
+    TdApi.InputPageBlockExpandableBlockQuote quote = new TdApi.InputPageBlockExpandableBlockQuote(
+      new TdApi.InputPageBlock[] {new TdApi.InputPageBlockParagraph(new TdApi.RichTextPlain("body"))}, null);
+    byte[] bytes = ArticleCodec.encode(quote);
+    int start = payloadOffset(bytes);
+    assertEquals(-460413487, ByteBuffer.wrap(bytes).getInt(start));
+    for (byte[] bad : new byte[][] {
+        withInt(bytes, start + 4, 100001), withInt(bytes, start + 4, -2),
+        withInt(bytes, start + 8, Integer.MAX_VALUE), withInt(bytes, start + 8, TdApi.PageBlockParagraph.CONSTRUCTOR)
+    }) {
+      byte[] before = bad.clone();
+      assertThrows(IOException.class, () -> ArticleCodec.decode(bad));
+      assertArrayEquals(before, bad);
+    }
+
+    // The old paragraph-less layout must not bypass the migrated depth limit.
+    byte[] input = fixture1826("editableInput");
+    int text = payloadOffset(input) + 16; // message, source, array length, quote
+    assertEquals(-1893880215, ByteBuffer.wrap(input).getInt(text - 4));
+    assertEquals(TdApi.RichTextUrl.CONSTRUCTOR, ByteBuffer.wrap(input).getInt(text));
+    // URL at depth 4 in the migrated tree; its plain child is at depth 5.
+    for (int count : new int[] {123, 124}) {
+      ByteBuffer wrapped = ByteBuffer.allocate(input.length + count * 4);
+      wrapped.put(input, 0, text);
+      for (int i = 0; i < count; i++) wrapped.putInt(TdApi.RichTextBold.CONSTRUCTOR);
+      wrapped.put(input, text, input.length - text);
+      if (count == 123) assertNotNull(ArticleDocument.restore(wrapped.array()));
+      else assertThrows(IOException.class, () -> ArticleCodec.decode(wrapped.array()));
+    }
+    quote.blocks[0] = quote;
+    assertThrows(IllegalArgumentException.class, () -> ArticleCodec.encode(quote));
+    assertThrows(IllegalArgumentException.class, () -> ArticleCodec.visit(quote, (node, depth) -> { }));
   }
 
   @Test public void wrongNestedFieldTypeIsReportedAsIOException () throws Exception {

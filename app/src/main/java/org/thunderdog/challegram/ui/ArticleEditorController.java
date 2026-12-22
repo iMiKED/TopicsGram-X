@@ -38,6 +38,7 @@ import org.thunderdog.challegram.data.article.ArticleHistory;
 import org.thunderdog.challegram.data.article.ArticleMediaFiles;
 import org.thunderdog.challegram.data.article.ArticleSendTracker;
 import org.thunderdog.challegram.data.article.ArticleCodec;
+import org.thunderdog.challegram.data.article.ArticleComposer;
 import org.thunderdog.challegram.data.article.ArticlePreviewMapper;
 import org.thunderdog.challegram.data.article.ArticleRichText;
 import org.thunderdog.challegram.data.article.ArticleValidator;
@@ -440,10 +441,7 @@ public final class ArticleEditorController extends ViewController<ArticleEditorC
             else if (content instanceof TdApi.InputMessageDocument) { TdApi.InputMessageDocument document = (TdApi.InputMessageDocument) content; text = document.caption; block = new TdApi.InputPageBlockDocument(document.document, emptyCaption()); }
             else throw new IllegalArgumentException("Unsupported gallery result");
             if (text != null && !text.text.isEmpty()) {
-              TdApi.InputPageBlock[] paragraphs = ((TdApi.RichMessageSourceBlocks) org.thunderdog.challegram.data.article.ArticleComposer.fromText(text, working.isRtl).toInput().source).blocks;
-              List<TdApi.RichText> caption = new ArrayList<>();
-              for (TdApi.InputPageBlock paragraph : paragraphs) { if (!caption.isEmpty()) caption.add(new TdApi.RichTextPlain("\n")); for (ArticleEditorTree.TextField field : ArticleEditorTree.fields(paragraph)) caption.add(field.value); }
-              ArticleEditorTree.caption(block).text = new TdApi.RichTexts(caption.toArray(new TdApi.RichText[0]));
+              ArticleEditorTree.caption(block).text = ArticleComposer.caption(text);
             }
             handler.post(() -> { try { prepareMedia(block); fields.insert(block); saveDraft(); } finally { finishImport(); } });
           } catch (RuntimeException invalid) { handler.post(() -> { finishImport(); if (!isDestroyed()) UI.showToast(R.string.ArticleMediaImportFailed, Toast.LENGTH_LONG); }); }
@@ -655,10 +653,15 @@ public final class ArticleEditorController extends ViewController<ArticleEditorC
     prompt(title, value, result -> { setter.accept(result); target.updateSelectedElement(element); });
   }
 
+  private static void showValidationProblem (ArticleValidator.Problem problem) {
+    UI.showToast(problem == ArticleValidator.Problem.EMPTY ? R.string.ArticleEmpty :
+      problem == ArticleValidator.Problem.READ_ONLY ? R.string.ArticleReadOnly : R.string.ArticleLimitExceeded, Toast.LENGTH_LONG);
+  }
+
   private void preview () {
     TdlibOptions limits = tdlib.options();
     ArticleValidator.Problem problem = ArticleValidator.validate(working, new ArticleValidator.Limits(limits.richMessageTextLengthMax, limits.richMessageBlockCountMax, limits.richMessageDepthMax, limits.richMessageMediaCountMax, limits.richMessageTableColumnCountMax));
-    if (problem != null) { UI.showToast(problem == ArticleValidator.Problem.EMPTY ? R.string.ArticleEmpty : R.string.ArticleLimitExceeded, Toast.LENGTH_LONG); return; }
+    if (problem != null) { showValidationProblem(problem); return; }
     ArticleDocument document = new ArticleDocument(working); saveDraft();
     ArticleFiles.resolve(tdlib, new TdApi.Object[] {working}, true, resolved -> runOnUiThreadOptional(() -> {
       try {
@@ -734,6 +737,15 @@ public final class ArticleEditorController extends ViewController<ArticleEditorC
     }
     if (entry.block instanceof TdApi.InputPageBlockDetails) {
       labels.add(R.string.ArticleExpanded); actions.add(() -> { TdApi.InputPageBlockDetails details = (TdApi.InputPageBlockDetails) entry.block; details.isOpen = !details.isOpen; structureChanged(); });
+    }
+    if (entry.block instanceof TdApi.InputPageBlockExpandableBlockQuote) {
+      TdApi.InputPageBlockExpandableBlockQuote quote = (TdApi.InputPageBlockExpandableBlockQuote) entry.block;
+      // Nonempty credits already have a rich editor immediately below the children.
+      if (quote.credit == null || quote.credit instanceof TdApi.RichTextPlain && ArticleRichText.plain(quote.credit).isEmpty()) {
+        labels.add(R.string.ArticleCredit); actions.add(() -> prompt(R.string.ArticleCredit, "", value -> {
+          if (!value.isEmpty()) { quote.credit = new TdApi.RichTextPlain(value); structureChanged(); }
+        }));
+      }
     }
     if (entry.block instanceof TdApi.InputPageBlockSectionHeading) {
       labels.add(R.string.ArticleHeadingSize); actions.add(() -> prompt(R.string.ArticleHeadingSize, Integer.toString(((TdApi.InputPageBlockSectionHeading) entry.block).size), value -> {
@@ -813,7 +825,7 @@ public final class ArticleEditorController extends ViewController<ArticleEditorC
     if (type == R.string.ArticleCode) return new TdApi.InputPageBlockPreformatted(emptyText(), "");
     if (type == R.string.ArticleFooter) return new TdApi.InputPageBlockFooter(emptyText());
     if (type == R.string.ArticleQuote) return new TdApi.InputPageBlockBlockQuote(paragraph(), emptyText());
-    if (type == R.string.ArticleExpandableQuote) return new TdApi.InputPageBlockExpandableBlockQuote(emptyText(), emptyText());
+    if (type == R.string.ArticleExpandableQuote) return new TdApi.InputPageBlockExpandableBlockQuote(paragraph(), emptyText());
     if (type == R.string.ArticlePullQuote) return new TdApi.InputPageBlockPullQuote(emptyText(), emptyText());
     if (type == R.string.ArticleList) return new TdApi.InputPageBlockList(new TdApi.InputPageBlockListItem[] {new TdApi.InputPageBlockListItem(paragraph(), false, false, 0, "")});
     if (type == R.string.ArticleDetails) return new TdApi.InputPageBlockDetails(emptyText(), paragraph(), true);
@@ -888,17 +900,14 @@ public final class ArticleEditorController extends ViewController<ArticleEditorC
     if (kind == null) intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"image/*", "video/*"});
     context().putActivityResultHandler(PICK_MEDIA, (request, result, data) -> {
       if (result != Activity.RESULT_OK || data == null || data.getData() == null || isDestroyed()) return;
-      Uri uri = data.getData();
-      String mime = context().getContentResolver().getType(uri);
-      ArticleMediaFiles.Kind selectedKind = kind != null ? kind : mime != null && mime.startsWith("video/") ? ArticleMediaFiles.Kind.VIDEO : "image/gif".equals(mime) ? ArticleMediaFiles.Kind.ANIMATION : ArticleMediaFiles.Kind.PHOTO;
-      importMedia(uri, selectedKind, callback);
+      importMedia(data.getData(), kind, callback);
     });
     try { context().startActivityForResult(intent, PICK_MEDIA); }
     catch (RuntimeException e) { context().putActivityResultHandler(PICK_MEDIA, null); UI.showToast(R.string.ArticleMediaImportFailed, Toast.LENGTH_LONG); }
   }
   private void beginImport () { pendingImports++; importing = true; enableTree(root, false); }
   private void finishImport () { pendingImports--; importing = pendingImports != 0; if (!isDestroyed()) { enableTree(root, !sending && !importing); updateToolState(); updateHistory(); } }
-  private void importMedia (Uri uri, ArticleMediaFiles.Kind selectedKind, Consumer<TdApi.InputPageBlock> callback) {
+  private void importMedia (Uri uri, @Nullable ArticleMediaFiles.Kind selectedKind, Consumer<TdApi.InputPageBlock> callback) {
     beginImport();
     IMPORTS.execute(() -> {
         try {
@@ -969,7 +978,7 @@ public final class ArticleEditorController extends ViewController<ArticleEditorC
     if (sending || importing || recoveryPending || getArgumentsStrict().userId != tdlib.myUserId()) return;
     TdlibOptions options = tdlib.options();
     ArticleValidator.Problem problem = ArticleValidator.validate(working, new ArticleValidator.Limits(options.richMessageTextLengthMax, options.richMessageBlockCountMax, options.richMessageDepthMax, options.richMessageMediaCountMax, options.richMessageTableColumnCountMax));
-    if (problem != null) { UI.showToast(problem == ArticleValidator.Problem.EMPTY ? R.string.ArticleEmpty : R.string.ArticleLimitExceeded, Toast.LENGTH_LONG); return; }
+    if (problem != null) { showValidationProblem(problem); return; }
     saveDraft();
     Args args = getArgumentsStrict();
     ArticleDocument snapshot = new ArticleDocument(working);
@@ -1013,7 +1022,8 @@ public final class ArticleEditorController extends ViewController<ArticleEditorC
     Args args = getArgumentsStrict();
     if (args.userId != tdlib.myUserId()) return;
     TdlibOptions limits = tdlib.options();
-    if (ArticleValidator.validate(snapshot.toInput(), new ArticleValidator.Limits(limits.richMessageTextLengthMax, limits.richMessageBlockCountMax, limits.richMessageDepthMax, limits.richMessageMediaCountMax, limits.richMessageTableColumnCountMax)) != null) { UI.showToast(R.string.ArticleLimitExceeded, Toast.LENGTH_LONG); return; }
+    ArticleValidator.Problem problem = ArticleValidator.validate(snapshot.toInput(), new ArticleValidator.Limits(limits.richMessageTextLengthMax, limits.richMessageBlockCountMax, limits.richMessageDepthMax, limits.richMessageMediaCountMax, limits.richMessageTableColumnCountMax));
+    if (problem != null) { showValidationProblem(problem); return; }
     setSending(true); saveDraft(); createSendTracker(snapshot);
     if (!args.owner.sendArticle(snapshot, args.chatId, args.topic, options, sendTracker::accept)) sendTracker.accept(null);
   }

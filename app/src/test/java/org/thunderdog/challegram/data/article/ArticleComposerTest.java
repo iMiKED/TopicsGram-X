@@ -51,6 +51,39 @@ public class ArticleComposerTest {
     assertEquals("java", code.language); assertEquals("code", ArticleRichText.plain(code.text));
     assertEquals("after", ArticleRichText.plain(text(result[2])));
   }
+  @Test public void expandableQuoteKeepsEmojiAtBoundaryCodeLanguageAndDate () {
+    String body = "😀\nrun\ndate";
+    TdApi.InputPageBlock[] result = blocks(body + "\nafter",
+      new TdApi.TextEntity(0, body.length(), new TdApi.TextEntityTypeExpandableBlockQuote()),
+      new TdApi.TextEntity(0, 2, new TdApi.TextEntityTypeCustomEmoji(123)),
+      new TdApi.TextEntity(3, 3, new TdApi.TextEntityTypePreCode("java")),
+      new TdApi.TextEntity(7, 4, new TdApi.TextEntityTypeDateTime(1720000000, new TdApi.DateTimeFormattingTypeRelative())));
+    assertEquals(2, result.length);
+    TdApi.InputPageBlock[] children = ((TdApi.InputPageBlockExpandableBlockQuote) result[0]).blocks;
+    assertEquals(3, children.length);
+    assertEquals(123, ((TdApi.RichTextCustomEmoji) text(children[0])).customEmojiId);
+    assertEquals("java", ((TdApi.InputPageBlockPreformatted) children[1]).language);
+    assertEquals("run", ArticleRichText.plain(((TdApi.InputPageBlockPreformatted) children[1]).text));
+    TdApi.RichTextDateTime date = (TdApi.RichTextDateTime) text(children[2]);
+    assertEquals(1720000000, date.unixTime);
+    assertTrue(date.formattingType instanceof TdApi.DateTimeFormattingTypeRelative);
+    assertEquals("after", ArticleRichText.plain(text(result[1])));
+  }
+
+  @Test public void captionDoesNotDropQuotedLinesOrTheirEntities () {
+    String text = "before\n😀\nlink\nafter";
+    TdApi.RichText caption = ArticleComposer.caption(new TdApi.FormattedText(text, new TdApi.TextEntity[] {
+      new TdApi.TextEntity(7, 7, new TdApi.TextEntityTypeExpandableBlockQuote()),
+      new TdApi.TextEntity(7, 2, new TdApi.TextEntityTypeCustomEmoji(42)),
+      new TdApi.TextEntity(10, 4, new TdApi.TextEntityTypeTextUrl("https://example.org"))
+    }));
+    TdApi.FormattedText exported = ArticleTextExport.caption(new TdApi.PageBlockCaption(caption, null));
+    assertEquals(text, exported.text);
+    assertEquals(2, exported.entities.length);
+    assertEquals(42, ((TdApi.TextEntityTypeCustomEmoji) exported.entities[0].type).customEmojiId);
+    assertEquals("https://example.org", ((TdApi.TextEntityTypeTextUrl) exported.entities[1].type).url);
+  }
+
   @Test public void styleCrossingLineBreakRetainsBothParts () {
     TdApi.InputPageBlock[] result = blocks("ab\ncd", new TdApi.TextEntity(1, 3, new TdApi.TextEntityTypeItalic()));
     for (TdApi.InputPageBlock block : result) {

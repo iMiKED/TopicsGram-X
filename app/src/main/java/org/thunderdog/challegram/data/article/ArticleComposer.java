@@ -42,7 +42,7 @@ public final class ArticleComposer {
       type instanceof TdApi.TextEntityTypeExpandableBlockQuote;
   }
 
-  public static ArticleDocument fromText (TdApi.FormattedText input, boolean rtl) {
+  private static TdApi.TextEntity[] checkedEntities (TdApi.FormattedText input) {
     if (input == null || input.text == null) throw new IllegalArgumentException("Missing composer text");
     TdApi.TextEntity[] entities = input.entities == null ? new TdApi.TextEntity[0] : input.entities.clone();
     for (TdApi.TextEntity entity : entities) {
@@ -50,6 +50,18 @@ public final class ArticleComposer {
         throw new IllegalArgumentException("Invalid composer entity");
     }
     Arrays.sort(entities, Comparator.comparingInt((TdApi.TextEntity e) -> e.offset).thenComparingInt(e -> -e.length));
+    return entities;
+  }
+
+  /** Media captions have one RichText slot, not a block tree. Keep the original
+   * text (including line breaks inside quotes) and its inline entities. */
+  public static TdApi.RichText caption (TdApi.FormattedText input) {
+    TdApi.TextEntity[] entities = checkedEntities(input);
+    return inline(input.text, entities, 0, input.text.length());
+  }
+
+  public static ArticleDocument fromText (TdApi.FormattedText input, boolean rtl) {
+    TdApi.TextEntity[] entities = checkedEntities(input);
     List<TdApi.InputPageBlock> blocks = blocks(input.text, entities, 0, input.text.length(), null, 0);
     if (blocks.isEmpty()) blocks.add(new TdApi.InputPageBlockParagraph(new TdApi.RichTextPlain("")));
     return new ArticleDocument(new TdApi.InputRichMessage(new TdApi.RichMessageSourceBlocks(blocks.toArray(new TdApi.InputPageBlock[0])), rtl, true));
@@ -69,11 +81,11 @@ public final class ArticleComposer {
       if (!isBlock(entity.type) || entity.offset < position || entity.offset + entity.length > to) continue;
       paragraphs(out, text, entities, position, entity.offset, false);
       int end = entity.offset + entity.length;
-      if (entity.type instanceof TdApi.TextEntityTypeBlockQuote) {
-        List<TdApi.InputPageBlock> children = blocks(text, entities, entity.offset, end, entity, depth + 1);
-        out.add(new TdApi.InputPageBlockBlockQuote(children.toArray(new TdApi.InputPageBlock[0]), new TdApi.RichTextPlain("")));
-      } else if (entity.type instanceof TdApi.TextEntityTypeExpandableBlockQuote) {
-        out.add(new TdApi.InputPageBlockExpandableBlockQuote(inline(text, entities, entity.offset, end), new TdApi.RichTextPlain("")));
+      if (entity.type instanceof TdApi.TextEntityTypeBlockQuote || entity.type instanceof TdApi.TextEntityTypeExpandableBlockQuote) {
+        TdApi.InputPageBlock[] children = blocks(text, entities, entity.offset, end, entity, depth + 1).toArray(new TdApi.InputPageBlock[0]);
+        out.add(entity.type instanceof TdApi.TextEntityTypeExpandableBlockQuote ?
+          new TdApi.InputPageBlockExpandableBlockQuote(children, new TdApi.RichTextPlain("")) :
+          new TdApi.InputPageBlockBlockQuote(children, new TdApi.RichTextPlain("")));
       } else {
         out.add(new TdApi.InputPageBlockPreformatted(inline(text, entities, entity.offset, end), entity.type instanceof TdApi.TextEntityTypePreCode ? ((TdApi.TextEntityTypePreCode) entity.type).language : ""));
       }

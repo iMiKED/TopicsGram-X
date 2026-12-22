@@ -22,7 +22,16 @@ public final class ArticleMediaFiles {
   private ArticleMediaFiles () { }
   public enum Kind { PHOTO, VIDEO, ANIMATION, AUDIO, DOCUMENT, VOICE }
 
-  public static TdApi.InputPageBlock importFile (Context context, int accountId, long userId, Uri uri, Kind kind, long maxBytes) throws IOException {
+  public static TdApi.InputPageBlock importFile (Context context, int accountId, long userId, Uri uri, @androidx.annotation.Nullable Kind kind, long maxBytes) throws IOException {
+    // Validate the same parsed URI we pass to the resolver, before even looking up its MIME type.
+    uri = Uri.parse(uri.toString());
+    if (!("file".equals(uri.getScheme()) || "content".equals(uri.getScheme())) || U.isInternalUri(uri)) {
+      throw new IOException("Invalid article attachment");
+    }
+    if (kind == null) {
+      String mime = context.getContentResolver().getType(uri);
+      kind = mime != null && mime.startsWith("video/") ? Kind.VIDEO : "image/gif".equals(mime) ? Kind.ANIMATION : Kind.PHOTO;
+    }
     String name = "file".equals(uri.getScheme()) ? uri.getLastPathSegment() : "attachment";
     if (name == null) name = "attachment";
     try (Cursor cursor = context.getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
